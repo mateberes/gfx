@@ -7920,6 +7920,7 @@ void Device::SetEnabledFeatures(const DeviceConfig& config, Feature optional_fea
     enabled_features.core12.shaderStorageImageArrayNonUniformIndexing = VK_TRUE;
     enabled_features.core13.synchronization2 = VK_TRUE;
     enabled_features.core13.dynamicRendering = VK_TRUE;
+    enabled_features.core13.shaderDemoteToHelperInvocation = VK_TRUE;
 
     extension_features = {};
 
