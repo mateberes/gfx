@@ -1986,7 +1986,6 @@ struct BufferDesc
     u64 alignment = 1;
     BufferUsage buffer_usage = BufferUsage::VertexBuffer;
     MemoryType memory_type = MemoryType::CPU_GPU;
-    SharingMode sharing_mode = SharingMode::Exclusive;
 };
 
 struct SamplerDesc
@@ -2327,6 +2326,7 @@ struct DeviceInfo
     f32 timestamp_period_ns = 0.0f;
     u32 graphics_queue_family = 0;
     u32 transfer_queue_family = 0;
+    u32 compute_queue_family = 0;
     const VkPhysicalDeviceLimits* limits = nullptr;
     u32 num_memory_heaps = 0;
     std::array<MemoryHeapInfo, VK_MAX_MEMORY_HEAPS> memory_heaps = {};
@@ -2367,6 +2367,18 @@ struct PendingBarriers
     std::array<VkBufferMemoryBarrier2, MAX_PENDING_BARRIERS> buffer_barriers = {};
     u32 num_texture_barriers = 0;
     u32 num_buffer_barriers = 0;
+};
+
+enum class QueueType : u8
+{
+    Graphics = 0,
+    Compute,
+};
+
+struct SyncPoint
+{
+    VkSemaphore semaphore = nullptr;
+    u64 value = 0;
 };
 
 #if GFX_DEBUG
@@ -2461,6 +2473,7 @@ class CommandBuffer
 
     Device* device = nullptr;
     VkCommandBuffer vk_cmd_buffer = nullptr;
+    QueueType queue_type = QueueType::Graphics;
     u32 cmd_slot_idx = 0;
     Handle<Pipeline> current_pipeline;
     RenderPassType current_render_pass_type = RenderPassType::None;
@@ -2493,12 +2506,6 @@ class CommandBuffer
     u32 timestamp_end_index = 0;
 };
 
-struct SyncPoint
-{
-    VkSemaphore semaphore = nullptr;
-    u64 value = 0;
-};
-
 struct Frame
 {
     CommandBuffer cmd;
@@ -2513,13 +2520,14 @@ struct CommandQueue
     CommandQueue() = default;
     GFX_NON_MOVABLE(CommandQueue);
 
-    void Initialize(Device& device, u32 family, u32 max_slots);
+    void Initialize(Device& device, u32 family, u32 max_slots, VkSemaphore completion_semaphore);
     void Shutdown(Device& device);
 
     CommandBuffer Acquire(Device& device);
     void End(const CommandBuffer& cmd, u64 timeline_value);
-    void Submit(Device& device, const CommandBuffer& cmd, Span<VkSemaphoreSubmitInfo> waits = {}, Span<VkSemaphoreSubmitInfo> signals = {}, VkCommandBuffer upload_cmd = nullptr);
+    void Submit(const CommandBuffer& cmd, u64 timeline_value, Span<VkSemaphoreSubmitInfo> waits = {}, Span<VkSemaphoreSubmitInfo> signals = {}, VkCommandBuffer upload_cmd = nullptr);
 
+    VkSemaphore completion_semaphore = nullptr;
     u32 queue_family = 0;
     u32 slot = 0;
     u32 num_open_command_buffers = 0;
@@ -2667,11 +2675,11 @@ struct alignas(128) Device
     void Destroy(Handle<Texture> handle);
     void Destroy(Handle<AccelerationStructure> handle);
 
-    CommandBuffer AcquireCommandBuffer();
+    CommandBuffer AcquireCommandBuffer(QueueType queue_type = QueueType::Graphics);
 
     Frame NewFrame();
-    SyncPoint SubmitFrame(Frame& frame);
-    SyncPoint Submit(const CommandBuffer& cmd, Span<VkSemaphoreSubmitInfo> extra_waits = {}, Span<VkSemaphoreSubmitInfo> extra_signals = {});
+    SyncPoint SubmitFrame(Frame& frame, Span<const SyncPoint> waits = {});
+    SyncPoint Submit(const CommandBuffer& cmd, Span<const SyncPoint> waits = {}, Span<VkSemaphoreSubmitInfo> extra_waits = {}, Span<VkSemaphoreSubmitInfo> extra_signals = {});
 
     bool IsComplete(SyncPoint point) const;
     void WaitFor(SyncPoint point) const;
@@ -2817,14 +2825,25 @@ struct alignas(128) Device
 
     BindlessResourcePool bindless_resource_pool;
 
+    std::array<u32, 2> queue_families = {};
+    u32 num_queue_families = 0;
+
     CommandQueue graphics_queue;
     CommandQueue upload_queue;
+    CommandQueue compute_queue;
+
     u32 graphics_queue_family = INVALID_QUEUE_FAMILY;
     u32 transfer_queue_family = INVALID_QUEUE_FAMILY;
+    u32 compute_queue_family = INVALID_QUEUE_FAMILY;
+
     VkSemaphore graphics_timeline = nullptr;
     u64 graphics_timeline_value = 0;
+    VkSemaphore compute_timeline = nullptr;
+    u64 compute_timeline_value = 0;
+    u64 compute_upload_value = 0;
 
     bool timestamps_supported = false;
+    bool compute_timestamps_supported = false;
     bool ray_tracing_maintenance1_supported = false;
     bool null_descriptor_supported = false;
 
@@ -2858,6 +2877,7 @@ struct alignas(128) Device
         std::vector<const char*> pass_names;
         std::vector<u64> timestamps;
         u64 last_graphics_value = 0;
+        u64 last_compute_value = 0;
         std::vector<Deletion> deletions;
     };
 
@@ -2874,7 +2894,7 @@ struct alignas(128) Device
     std::vector<FrameData> frame_data;
 
     TempAllocator temp_allocator;
-    Handle<Buffer> accelstruct_scratch_buffer;
+    std::array<Handle<Buffer>, 2> accelstruct_scratch_buffers;
 
     Pool<Buffer> buffer_pool;
     Pool<Texture> texture_pool;
@@ -4332,7 +4352,8 @@ void CommandBuffer::SetGlobalConstants(const void* data, u32 size) const
 
     const VkDescriptorSet uniform_set = device->bindless_resource_pool.uniform_descriptor_set;
     const u32 offset = static_cast<u32>(allocation.offset);
-    vkCmdBindDescriptorSets(vk_cmd_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, device->bindless_resource_pool.pipeline_layout, 1, 1, &uniform_set, 1, &offset);
+    if (queue_type == QueueType::Graphics)
+        vkCmdBindDescriptorSets(vk_cmd_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, device->bindless_resource_pool.pipeline_layout, 1, 1, &uniform_set, 1, &offset);
     vkCmdBindDescriptorSets(vk_cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, device->bindless_resource_pool.pipeline_layout, 1, 1, &uniform_set, 1, &offset);
     if (device->features & Feature::RayTracing)
         vkCmdBindDescriptorSets(vk_cmd_buffer, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, device->bindless_resource_pool.pipeline_layout, 1, 1, &uniform_set, 1, &offset);
@@ -4340,6 +4361,7 @@ void CommandBuffer::SetGlobalConstants(const void* data, u32 size) const
 
 void CommandBuffer::BindPipeline(Handle<Pipeline> pipeline, BindPoint bind_point)
 {
+    GFX_ASSERT((bind_point != BindPoint::Graphics || queue_type == QueueType::Graphics) && "graphics pipeline in compute only queue");
     if (current_pipeline == pipeline)
         return;
 
@@ -4365,57 +4387,67 @@ void CommandBuffer::BindPipeline(Handle<Pipeline> pipeline, BindPoint bind_point
 
 void CommandBuffer::BindIndexBuffer(Handle<Buffer> buffer, IndexType type, u64 offset)
 {
+    GFX_ASSERT(queue_type == QueueType::Graphics && "graphics command in compute only queue");
     vkCmdBindIndexBuffer(vk_cmd_buffer, buffer->vk_buffer, offset, ToVkIndexType(type));
 }
 
 void CommandBuffer::Draw(u32 vertex_count, u32 instance_count, u32 first_vertex, u32 first_instance) const
 {
+    GFX_ASSERT(queue_type == QueueType::Graphics && "graphics command in compute only queue");
     vkCmdDraw(vk_cmd_buffer, vertex_count, instance_count, first_vertex, first_instance);
 }
 
 void CommandBuffer::DrawIndexed(u32 index_count, u32 instance_count, u32 first_index, i32 vertex_offset, u32 first_instance) const
 {
+    GFX_ASSERT(queue_type == QueueType::Graphics && "graphics command in compute only queue");
     vkCmdDrawIndexed(vk_cmd_buffer, index_count, instance_count, first_index, vertex_offset, first_instance);
 }
 
 void CommandBuffer::DrawIndirect(Handle<Buffer> buffer, u64 offset, u32 draw_count, u32 stride) const
 {
+    GFX_ASSERT(queue_type == QueueType::Graphics && "graphics command in compute only queue");
     GFX_ASSERT(offset % 4 == 0 && stride % 4 == 0 && (draw_count <= 1 || stride >= sizeof(VkDrawIndirectCommand)));
     vkCmdDrawIndirect(vk_cmd_buffer, buffer->vk_buffer, offset, draw_count, stride);
 }
 
 void CommandBuffer::DrawIndexedIndirect(Handle<Buffer> buffer, u64 offset, u32 draw_count, u32 stride) const
 {
+    GFX_ASSERT(queue_type == QueueType::Graphics && "graphics command in compute only queue");
     GFX_ASSERT(offset % 4 == 0 && stride % 4 == 0 && (draw_count <= 1 || stride >= sizeof(VkDrawIndexedIndirectCommand)));
     vkCmdDrawIndexedIndirect(vk_cmd_buffer, buffer->vk_buffer, offset, draw_count, stride);
 }
 
 void CommandBuffer::DrawIndirectCount(Handle<Buffer> buffer, u64 offset, Handle<Buffer> count_buffer, u64 count_offset, u32 max_draw_count, u32 stride) const
 {
+    GFX_ASSERT(queue_type == QueueType::Graphics && "graphics command in compute only queue");
     GFX_ASSERT(device->HasFeature(Feature::DrawIndirectCount) && "DrawIndirectCount is not enabled");
     vkCmdDrawIndirectCount(vk_cmd_buffer, buffer->vk_buffer, offset, count_buffer->vk_buffer, count_offset, max_draw_count, stride);
 }
 
 void CommandBuffer::DrawIndexedIndirectCount(Handle<Buffer> buffer, u64 offset, Handle<Buffer> count_buffer, u64 count_offset, u32 max_draw_count, u32 stride) const
 {
+    GFX_ASSERT(queue_type == QueueType::Graphics && "graphics command in compute only queue");
     GFX_ASSERT(device->HasFeature(Feature::DrawIndirectCount) && "DrawIndirectCount is not enabled");
     vkCmdDrawIndexedIndirectCount(vk_cmd_buffer, buffer->vk_buffer, offset, count_buffer->vk_buffer, count_offset, max_draw_count, stride);
 }
 
 void CommandBuffer::DrawMeshTasks(u32 x, u32 y, u32 z) const
 {
+    GFX_ASSERT(queue_type == QueueType::Graphics && "graphics command in compute only queue");
     GFX_ASSERT(device->mesh_shader_functions.draw_mesh_tasks && "MeshShader is not enabled");
     device->mesh_shader_functions.draw_mesh_tasks(vk_cmd_buffer, x, y, z);
 }
 
 void CommandBuffer::DrawMeshTasksIndirect(Handle<Buffer> buffer, u64 offset, u32 draw_count, u32 stride) const
 {
+    GFX_ASSERT(queue_type == QueueType::Graphics && "graphics command in compute only queue");
     GFX_ASSERT(device->mesh_shader_functions.draw_mesh_tasks_indirect && "MeshShader is not enabled");
     device->mesh_shader_functions.draw_mesh_tasks_indirect(vk_cmd_buffer, buffer->vk_buffer, offset, draw_count, stride);
 }
 
 void CommandBuffer::DrawMeshTasksIndirectCount(Handle<Buffer> buffer, u64 offset, Handle<Buffer> count_buffer, u64 count_offset, u32 max_draw_count, u32 stride) const
 {
+    GFX_ASSERT(queue_type == QueueType::Graphics && "graphics command in compute only queue");
     GFX_ASSERT(device->mesh_shader_functions.draw_mesh_tasks_indirect_count && "MeshShader is not enabled");
     GFX_ASSERT(device->HasFeature(Feature::DrawIndirectCount) && "DrawIndirectCount is not enabled");
     device->mesh_shader_functions.draw_mesh_tasks_indirect_count(vk_cmd_buffer, buffer->vk_buffer, offset, count_buffer->vk_buffer, count_offset, max_draw_count, stride);
@@ -4596,6 +4628,7 @@ void CommandBuffer::CopyTextureToBuffer(Handle<Texture> src, const TextureRegion
 
 void CommandBuffer::BeginRenderPass(const RenderPassDesc& desc)
 {
+    GFX_ASSERT(queue_type == QueueType::Graphics && "graphics command in compute only queue");
     GFX_ASSERT(current_render_pass_type == RenderPassType::None);
     GFX_ASSERT(desc.color_targets.size() <= GFX_MAX_COLOR_TARGETS);
 
@@ -4811,6 +4844,7 @@ void CommandBuffer::EndComputePass()
 
 void CommandBuffer::SetViewport(const Viewport& viewport) const
 {
+    GFX_ASSERT(queue_type == QueueType::Graphics && "graphics command in compute only queue");
     const VkViewport vk_viewport =
     {
         .x = viewport.x,
@@ -4825,6 +4859,7 @@ void CommandBuffer::SetViewport(const Viewport& viewport) const
 
 void CommandBuffer::SetScissor(const Scissor& scissor) const
 {
+    GFX_ASSERT(queue_type == QueueType::Graphics && "graphics command in compute only queue");
     const VkRect2D rect =
     {
         .offset = {scissor.x, scissor.y},
@@ -4835,6 +4870,7 @@ void CommandBuffer::SetScissor(const Scissor& scissor) const
 
 void CommandBuffer::SetDepthState(const DepthState& state) const
 {
+    GFX_ASSERT(queue_type == QueueType::Graphics && "graphics command in compute only queue");
     vkCmdSetDepthTestEnable(vk_cmd_buffer, state.test);
     vkCmdSetDepthWriteEnable(vk_cmd_buffer, state.write);
     vkCmdSetDepthCompareOp(vk_cmd_buffer, static_cast<VkCompareOp>(state.compare));
@@ -4842,6 +4878,7 @@ void CommandBuffer::SetDepthState(const DepthState& state) const
 
 void CommandBuffer::SetStencilState(const StencilState& state) const
 {
+    GFX_ASSERT(queue_type == QueueType::Graphics && "graphics command in compute only queue");
     vkCmdSetStencilTestEnable(vk_cmd_buffer, state.enable);
     vkCmdSetStencilOp(vk_cmd_buffer, VK_STENCIL_FACE_FRONT_BIT, static_cast<VkStencilOp>(state.front.fail), static_cast<VkStencilOp>(state.front.pass), static_cast<VkStencilOp>(state.front.depth_fail),
                       static_cast<VkCompareOp>(state.front.compare));
@@ -4854,17 +4891,20 @@ void CommandBuffer::SetStencilState(const StencilState& state) const
 
 void CommandBuffer::SetDepthBias(f32 constant, f32 slope, f32 clamp) const
 {
+    GFX_ASSERT(queue_type == QueueType::Graphics && "graphics command in compute only queue");
     vkCmdSetDepthBiasEnable(vk_cmd_buffer, constant != 0.0f || slope != 0.0f);
     vkCmdSetDepthBias(vk_cmd_buffer, constant, clamp, slope);
 }
 
 void CommandBuffer::SetCullMode(CullMode cull_mode) const
 {
+    GFX_ASSERT(queue_type == QueueType::Graphics && "graphics command in compute only queue");
     vkCmdSetCullMode(vk_cmd_buffer, static_cast<VkCullModeFlags>(cull_mode));
 }
 
 void CommandBuffer::SetFrontFace(FrontFace front_face) const
 {
+    GFX_ASSERT(queue_type == QueueType::Graphics && "graphics command in compute only queue");
     vkCmdSetFrontFace(vk_cmd_buffer, static_cast<VkFrontFace>(front_face));
 }
 
@@ -5105,6 +5145,42 @@ void CommandBuffer::FlushBarriers() const
     if (pending.num_texture_barriers == 0 && pending.num_buffer_barriers == 0)
         return;
 
+    if (queue_type == QueueType::Compute && device->compute_queue_family != device->graphics_queue_family)
+    {
+        constexpr VkPipelineStageFlags2 GRAPHICS_STAGES = static_cast<VkPipelineStageFlags2>(PipelineStage::IndexInput | PipelineStage::Vertex | PipelineStage::Task | PipelineStage::Mesh |
+                                                                                              PipelineStage::PreRasterization | PipelineStage::DepthStencil | PipelineStage::Fragment |
+                                                                                              PipelineStage::ColorOutput);
+        constexpr VkAccessFlags2 GRAPHICS_ACCESS = static_cast<VkAccessFlags2>(StageAccess::IndexRead | StageAccess::ColorRead | StageAccess::ColorWrite | StageAccess::DepthStencilRead |
+                                                                                StageAccess::DepthStencilWrite);
+        for (u32 i = 0; i < pending.num_texture_barriers; ++i)
+        {
+            VkImageMemoryBarrier2& barrier = pending.texture_barriers[i];
+            barrier.srcStageMask &= ~GRAPHICS_STAGES;
+            barrier.srcAccessMask &= ~GRAPHICS_ACCESS;
+            if (barrier.srcStageMask == VK_PIPELINE_STAGE_2_NONE)
+                barrier.srcAccessMask = VK_ACCESS_2_NONE;
+
+            barrier.dstStageMask &= ~GRAPHICS_STAGES;
+            barrier.dstAccessMask &= ~GRAPHICS_ACCESS;
+            if (barrier.dstStageMask == VK_PIPELINE_STAGE_2_NONE)
+                barrier.dstAccessMask = VK_ACCESS_2_NONE;
+        }
+
+        for (u32 i = 0; i < pending.num_buffer_barriers; ++i)
+        {
+            VkBufferMemoryBarrier2& barrier = pending.buffer_barriers[i];
+            barrier.srcStageMask &= ~GRAPHICS_STAGES;
+            barrier.srcAccessMask &= ~GRAPHICS_ACCESS;
+            if (barrier.srcStageMask == VK_PIPELINE_STAGE_2_NONE)
+                barrier.srcAccessMask = VK_ACCESS_2_NONE;
+
+            barrier.dstStageMask &= ~GRAPHICS_STAGES;
+            barrier.dstAccessMask &= ~GRAPHICS_ACCESS;
+            if (barrier.dstStageMask == VK_PIPELINE_STAGE_2_NONE)
+                barrier.dstAccessMask = VK_ACCESS_2_NONE;
+        }
+    }
+
     const VkDependencyInfo dependency_info =
     {
         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
@@ -5122,7 +5198,8 @@ void CommandBuffer::FlushBarriers() const
 
 void CommandBuffer::BeginPassTiming(const char* name)
 {
-    if (!device->timestamps_supported)
+    const bool timestamps_supported = queue_type == QueueType::Compute ? device->compute_timestamps_supported : device->timestamps_supported;
+    if (!timestamps_supported)
         return;
 
     Device::FrameData& frame_data = device->frame_data[frame_slot];
@@ -5137,7 +5214,8 @@ void CommandBuffer::BeginPassTiming(const char* name)
 
 void CommandBuffer::EndPassTiming()
 {
-    if (!device->timestamps_supported)
+    const bool timestamps_supported = queue_type == QueueType::Compute ? device->compute_timestamps_supported : device->timestamps_supported;
+    if (!timestamps_supported)
         return;
 
     vkCmdWriteTimestamp2(vk_cmd_buffer, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, device->frame_data[frame_slot].query_pool, timestamp_end_index);
@@ -5147,7 +5225,20 @@ void CommandBuffer::BuildAccelerationStructures(Span<const Handle<AccelerationSt
 {
     GFX_ASSERT(current_render_pass_type != RenderPassType::Graphics);
 
-    const VkDeviceAddress scratch_address = device->accelstruct_scratch_buffer->vk_device_address;
+    Handle<Buffer>& scratch_buffer = device->accelstruct_scratch_buffers[static_cast<u32>(queue_type)];
+    if (!scratch_buffer.IsValid())
+    {
+        scratch_buffer = device->CreateBuffer(
+        {
+            .debug_name = "accelstruct scratch",
+            .buffer_size = ACCELERATION_STRUCTURE_SCRATCH_SIZE,
+            .alignment = device->acceleration_structure_properties.minAccelerationStructureScratchOffsetAlignment,
+            .buffer_usage = BufferUsage::Storage,
+            .memory_type = MemoryType::GPU,
+        });
+    }
+
+    const VkDeviceAddress scratch_address = scratch_buffer->vk_device_address;
     VkAccelerationStructureBuildGeometryInfoKHR build_infos[MAX_ACCELERATION_STRUCTURE_BATCH] = {};
     VkAccelerationStructureBuildRangeInfoKHR ranges[MAX_ACCELERATION_STRUCTURE_BATCH] = {};
     const VkAccelerationStructureBuildRangeInfoKHR* range_pointers[MAX_ACCELERATION_STRUCTURE_BATCH] = {};
@@ -5198,8 +5289,9 @@ void CommandBuffer::BuildAccelerationStructures(Span<const Handle<AccelerationSt
     Barrier(PipelineStage::AccelerationStructureBuild, StageAccess::AccelerationStructureWrite, PipelineStage::AllCommands, StageAccess::AccelerationStructureRead);
 }
 
-void CommandQueue::Initialize(Device& device, u32 family, u32 max_slots)
+void CommandQueue::Initialize(Device& device, u32 family, u32 max_slots, VkSemaphore completion_semaphore)
 {
+    this->completion_semaphore = completion_semaphore;
     queue_family = family;
     slot = 0;
 
@@ -5253,7 +5345,7 @@ CommandBuffer CommandQueue::Acquire(Device& device)
         .pNext = nullptr,
         .flags = 0,
         .semaphoreCount = 1,
-        .pSemaphores = &device.graphics_timeline,
+        .pSemaphores = &completion_semaphore,
         .pValues = &slot_timeline_values[slot],
     };
     VK_CHECK(vkWaitSemaphores(device.vk_device, &wait_info, UINT64_MAX));
@@ -5297,9 +5389,9 @@ void CommandQueue::End(const CommandBuffer& cmd, u64 timeline_value)
     slot_timeline_values[cmd.cmd_slot_idx] = timeline_value;
 }
 
-void CommandQueue::Submit(Device& device, const CommandBuffer& cmd, Span<VkSemaphoreSubmitInfo> waits, Span<VkSemaphoreSubmitInfo> signals, VkCommandBuffer upload_cmd)
+void CommandQueue::Submit(const CommandBuffer& cmd, u64 timeline_value, Span<VkSemaphoreSubmitInfo> waits, Span<VkSemaphoreSubmitInfo> signals, VkCommandBuffer upload_cmd)
 {
-    End(cmd, device.graphics_timeline_value);
+    End(cmd, timeline_value);
 
     const VkCommandBufferSubmitInfo submit_infos[] =
     {
@@ -5704,24 +5796,18 @@ void Device::Initialize()
 {
     graphics_timeline = CreateTimelineSemaphore();
     graphics_timeline_value = 0;
+    compute_timeline = CreateTimelineSemaphore();
+    compute_timeline_value = 0;
+
+    graphics_queue.Initialize(*this, graphics_queue_family, GFX_MAX_COMMAND_SLOTS, graphics_timeline);
+    upload_queue.Initialize(*this, graphics_queue_family, GFX_MAX_UPLOAD_COMMAND_SLOTS, graphics_timeline);
+    compute_queue.Initialize(*this, compute_queue_family, GFX_MAX_COMMAND_SLOTS, compute_timeline);
 
     upload_ring.Initialize(*this, graphics_timeline);
     temp_allocator.Initialize(*this);
     bindless_resource_pool.Initialize(*this);
 
     RecreateSwapchainIfNeeded();
-
-    if (features & (Feature::RayTracing | Feature::RayQuery))
-    {
-        accelstruct_scratch_buffer = CreateBuffer(
-        {
-            .debug_name = "accelstruct scratch",
-            .buffer_size = ACCELERATION_STRUCTURE_SCRATCH_SIZE,
-            .alignment = acceleration_structure_properties.minAccelerationStructureScratchOffsetAlignment,
-            .buffer_usage = BufferUsage::Storage,
-            .memory_type = MemoryType::GPU,
-        });
-    }
 }
 
 void Device::Shutdown()
@@ -5747,12 +5833,14 @@ void Device::Shutdown()
     }
 
     swapchain.Destroy(*this);
-    Destroy(accelstruct_scratch_buffer);
+    for (Handle<Buffer> scratch_buffer : accelstruct_scratch_buffers)
+        Destroy(scratch_buffer);
 
     temp_allocator.Shutdown(*this);
     upload_ring.Shutdown(*this);
     graphics_queue.Shutdown(*this);
     upload_queue.Shutdown(*this);
+    compute_queue.Shutdown(*this);
     bindless_resource_pool.Shutdown(*this);
 
     for (u32 i = 0; i < GFX_MAX_FRAMES_IN_FLIGHT; ++i)
@@ -5793,6 +5881,12 @@ void Device::Shutdown()
     {
         vkDestroySemaphore(vk_device, graphics_timeline, nullptr);
         graphics_timeline = nullptr;
+    }
+
+    if (compute_timeline)
+    {
+        vkDestroySemaphore(vk_device, compute_timeline, nullptr);
+        compute_timeline = nullptr;
     }
 
     vkDestroyDevice(vk_device, nullptr);
@@ -6296,11 +6390,6 @@ Handle<Buffer> Device::CreateBuffer(const BufferDesc& desc)
     buffer.buffer_usage = desc.buffer_usage;
     buffer.memory_type = desc.memory_type;
 
-    // TODO: handle compute queue
-    u32 queue_family_indices[] = { graphics_queue_family, transfer_queue_family };
-
-    const bool concurrent_share = desc.sharing_mode == SharingMode::Concurrent && transfer_queue_family != graphics_queue_family;
-
     VkBufferCreateInfo buffer_create_info =
     {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -6308,9 +6397,9 @@ Handle<Buffer> Device::CreateBuffer(const BufferDesc& desc)
         .flags = 0,
         .size = desc.buffer_size,
         .usage = static_cast<VkBufferUsageFlags>(desc.buffer_usage),
-        .sharingMode = concurrent_share ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
-        .queueFamilyIndexCount = concurrent_share ? 2u : 0u,
-        .pQueueFamilyIndices = concurrent_share ? queue_family_indices : nullptr,
+        .sharingMode = num_queue_families > 1 ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
+        .queueFamilyIndexCount = num_queue_families,
+        .pQueueFamilyIndices = queue_families.data(),
     };
 
     buffer_create_info.usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -6458,9 +6547,9 @@ Handle<Texture> Device::CreateTexture(const TextureDesc& desc)
         .samples = static_cast<VkSampleCountFlagBits>(num_samples),
         .tiling = VK_IMAGE_TILING_OPTIMAL,
         .usage = texture.vk_texture_usage_flags,
-        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-        .queueFamilyIndexCount = 0,
-        .pQueueFamilyIndices = nullptr,
+        .sharingMode = num_queue_families > 1 ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
+        .queueFamilyIndexCount = num_queue_families,
+        .pQueueFamilyIndices = queue_families.data(),
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
     };
 
@@ -6742,14 +6831,17 @@ void Device::Destroy(Handle<AccelerationStructure> handle)
     acceleration_structure_pool.Free(handle);
 }
 
-CommandBuffer Device::AcquireCommandBuffer()
+CommandBuffer Device::AcquireCommandBuffer(QueueType queue_type)
 {
-    CommandBuffer cmd = graphics_queue.Acquire(*this);
+    CommandQueue& queue = queue_type == QueueType::Compute ? compute_queue : graphics_queue;
+    CommandBuffer cmd = queue.Acquire(*this);
     cmd.device = this;
+    cmd.queue_type = queue_type;
     cmd.frame_slot = last_frame_index;
 
     const VkDescriptorSet bindless_set = bindless_resource_pool.bindless_descriptor_set;
-    vkCmdBindDescriptorSets(cmd.vk_cmd_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, bindless_resource_pool.pipeline_layout, 0, 1, &bindless_set, 0, nullptr);
+    if (queue_type == QueueType::Graphics)
+        vkCmdBindDescriptorSets(cmd.vk_cmd_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, bindless_resource_pool.pipeline_layout, 0, 1, &bindless_set, 0, nullptr);
     vkCmdBindDescriptorSets(cmd.vk_cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, bindless_resource_pool.pipeline_layout, 0, 1, &bindless_set, 0, nullptr);
     if (features & Feature::RayTracing)
         vkCmdBindDescriptorSets(cmd.vk_cmd_buffer, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, bindless_resource_pool.pipeline_layout, 0, 1, &bindless_set, 0, nullptr);
@@ -6760,16 +6852,19 @@ CommandBuffer Device::AcquireCommandBuffer()
 Frame Device::NewFrame()
 {
     GFX_ASSERT(graphics_queue.num_open_command_buffers == 0 && "submit other command buffers before NewFrame");
+    GFX_ASSERT(compute_queue.num_open_command_buffers == 0 && "submit compute command buffers before NewFrame");
     FlushUploads();
 
+    const VkSemaphore timelines[] = { graphics_timeline, compute_timeline };
+    const u64 values[] = { frame_data[frame_index].last_graphics_value, frame_data[frame_index].last_compute_value };
     const VkSemaphoreWaitInfo wait_info =
     {
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
         .pNext = nullptr,
         .flags = 0,
-        .semaphoreCount = 1,
-        .pSemaphores = &graphics_timeline,
-        .pValues = &frame_data[frame_index].last_graphics_value,
+        .semaphoreCount = 2,
+        .pSemaphores = timelines,
+        .pValues = values,
     };
 
     VK_CHECK(vkWaitSemaphores(vk_device, &wait_info, UINT64_MAX));
@@ -6812,7 +6907,7 @@ Frame Device::NewFrame()
     };
 }
 
-SyncPoint Device::SubmitFrame(Frame& frame)
+SyncPoint Device::SubmitFrame(Frame& frame, Span<const SyncPoint> waits)
 {
     GFX_ASSERT(graphics_queue.num_open_command_buffers == 1 && "submit all other command buffers first");
     temp_allocator.EndFrame();
@@ -6821,7 +6916,7 @@ SyncPoint Device::SubmitFrame(Frame& frame)
     if (present)
         frame.cmd.TransitionTexture(swapchain.GetCurrentTexture(), TextureState::Present);
 
-    VkSemaphoreSubmitInfo waits[] =
+    VkSemaphoreSubmitInfo present_waits[] =
     {
         {
             .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
@@ -6846,7 +6941,7 @@ SyncPoint Device::SubmitFrame(Frame& frame)
     };
 
     const u32 num_present_semaphores = present ? 1 : 0;
-    const SyncPoint point = Submit(frame.cmd, Span(waits, num_present_semaphores), Span(signals, num_present_semaphores));
+    const SyncPoint point = Submit(frame.cmd, waits, Span(present_waits, num_present_semaphores), Span(signals, num_present_semaphores));
     if (present)
     {
         Present();
@@ -6859,16 +6954,76 @@ SyncPoint Device::SubmitFrame(Frame& frame)
     return point;
 }
 
-SyncPoint Device::Submit(const CommandBuffer& cmd, Span<VkSemaphoreSubmitInfo> extra_waits, Span<VkSemaphoreSubmitInfo> extra_signals)
+SyncPoint Device::Submit(const CommandBuffer& cmd, Span<const SyncPoint> waits, Span<VkSemaphoreSubmitInfo> extra_waits, Span<VkSemaphoreSubmitInfo> extra_signals)
 {
     constexpr u32 MAX_SIGNALS = 8;
+    constexpr u32 MAX_WAITS = 8;
     GFX_ASSERT(extra_signals.size() < MAX_SIGNALS);
+    GFX_ASSERT(waits.size() + extra_waits.size() < MAX_WAITS);
+
+    const bool compute = cmd.queue_type == QueueType::Compute;
+    if (compute)
+        FlushUploads();
+
+    VkSemaphoreSubmitInfo wait_infos[MAX_WAITS];
+    u32 num_waits = 0;
+    for (const VkSemaphoreSubmitInfo& wait : extra_waits)
+        wait_infos[num_waits++] = wait;
+
+    for (const SyncPoint& wait : waits)
+    {
+        wait_infos[num_waits++] =
+        {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+            .pNext = nullptr,
+            .semaphore = wait.semaphore,
+            .value = wait.value,
+            .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            .deviceIndex = 0,
+        };
+    }
 
     VkSemaphoreSubmitInfo signals[MAX_SIGNALS];
     u32 num_signals = 0;
     for (const VkSemaphoreSubmitInfo& signal : extra_signals)
     {
         signals[num_signals++] = signal;
+    }
+
+    if (compute)
+    {
+        if (last_upload_value > compute_upload_value)
+        {
+            wait_infos[num_waits++] =
+            {
+                .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+                .pNext = nullptr,
+                .semaphore = graphics_timeline,
+                .value = last_upload_value,
+                .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                .deviceIndex = 0,
+            };
+            compute_upload_value = last_upload_value;
+        }
+
+        signals[num_signals++] =
+        {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+            .pNext = nullptr,
+            .semaphore = compute_timeline,
+            .value = ++compute_timeline_value,
+            .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            .deviceIndex = 0,
+        };
+
+        compute_queue.Submit(cmd, compute_timeline_value, Span(wait_infos, num_waits), Span(signals, num_signals));
+        frame_data[last_frame_index].last_compute_value = compute_timeline_value;
+
+        return
+        {
+            .semaphore = compute_timeline,
+            .value = compute_timeline_value,
+        };
     }
 
     signals[num_signals++] =
@@ -6889,7 +7044,7 @@ SyncPoint Device::Submit(const CommandBuffer& cmd, Span<VkSemaphoreSubmitInfo> e
         upload_cmd = recorded.vk_cmd_buffer;
     }
 
-    graphics_queue.Submit(*this, cmd, extra_waits, Span(signals, num_signals), upload_cmd);
+    graphics_queue.Submit(cmd, graphics_timeline_value, Span(wait_infos, num_waits), Span(signals, num_signals), upload_cmd);
 
     frame_data[last_frame_index].last_graphics_value = graphics_timeline_value;
     return
@@ -7058,6 +7213,7 @@ DeviceInfo Device::GetInfo() const
         .timestamp_period_ns = device_properties.limits.timestampPeriod,
         .graphics_queue_family = graphics_queue_family,
         .transfer_queue_family = transfer_queue_family,
+        .compute_queue_family = compute_queue_family,
         .limits = &device_properties.limits,
     };
 
@@ -7274,6 +7430,7 @@ void Device::SelectPhysicalDevice(const DeviceConfig& config)
 
         u32 graphics = INVALID_QUEUE_FAMILY;
         u32 transfer = INVALID_QUEUE_FAMILY;
+        u32 compute = INVALID_QUEUE_FAMILY;
         for (u32 family = 0; family < num_families; ++family)
         {
             const VkQueueFlags flags = families[family].queueFlags;
@@ -7289,6 +7446,8 @@ void Device::SelectPhysicalDevice(const DeviceConfig& config)
                 graphics = family;
             if (transfer == INVALID_QUEUE_FAMILY && transfer_only && full_granularity)
                 transfer = family;
+            if (compute == INVALID_QUEUE_FAMILY && (flags & VK_QUEUE_COMPUTE_BIT) && !(flags & VK_QUEUE_GRAPHICS_BIT))
+                compute = family;
         }
 
         if (graphics == INVALID_QUEUE_FAMILY)
@@ -7316,7 +7475,9 @@ void Device::SelectPhysicalDevice(const DeviceConfig& config)
         device_properties = properties;
         graphics_queue_family = graphics;
         transfer_queue_family = transfer != INVALID_QUEUE_FAMILY ? transfer : graphics;
+        compute_queue_family = compute != INVALID_QUEUE_FAMILY ? compute : graphics;
         timestamps_supported = families[graphics].timestampValidBits != 0 && properties.limits.timestampPeriod != 0.0f;
+        compute_timestamps_supported = timestamps_supported && families[compute_queue_family].timestampValidBits != 0;
     }
 
     if (!vk_physical_device)
@@ -7355,20 +7516,32 @@ void Device::CreateLogicalDevice(const DeviceConfig& config)
         extension_names.push_back(extension.extensionName);
 
     const float priority = 1.0f;
-    const VkDeviceQueueCreateInfo queue =
+    const VkDeviceQueueCreateInfo queues[] =
     {
-        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-        .queueFamilyIndex = graphics_queue_family,
-        .queueCount = 1,
-        .pQueuePriorities = &priority,
+        {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            .queueFamilyIndex = graphics_queue_family,
+            .queueCount = 1,
+            .pQueuePriorities = &priority,
+        },
+        {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            .queueFamilyIndex = compute_queue_family,
+            .queueCount = 1,
+            .pQueuePriorities = &priority,
+        },
     };
+
+    num_queue_families = compute_queue_family != graphics_queue_family ? 2u : 1u;
+    for (u32 i = 0; i < num_queue_families; ++i)
+        queue_families[i] = queues[i].queueFamilyIndex;
 
     const VkDeviceCreateInfo create_info =
     {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .pNext = &features2,
-        .queueCreateInfoCount = 1,
-        .pQueueCreateInfos = &queue,
+        .queueCreateInfoCount = num_queue_families,
+        .pQueueCreateInfos = queues,
         .enabledExtensionCount = static_cast<u32>(extension_names.size()),
         .ppEnabledExtensionNames = extension_names.data(),
     };
@@ -7409,9 +7582,6 @@ void Device::CreateLogicalDevice(const DeviceConfig& config)
     }
 
     enabled_features.core13.pNext = extension_features.Link(features, nullptr);
-
-    graphics_queue.Initialize(*this, graphics_queue_family, GFX_MAX_COMMAND_SLOTS);
-    upload_queue.Initialize(*this, graphics_queue_family, GFX_MAX_UPLOAD_COMMAND_SLOTS);
 
     LogDeviceInfo(config.required_features | config.optional_features);
 }
@@ -7567,6 +7737,7 @@ void Device::DeferDeletion(const Deletion& deletion)
     FrameData& frame = frame_data[last_frame_index];
     frame.deletions.push_back(deletion);
     frame.last_graphics_value = graphics_timeline_value;
+    frame.last_compute_value = compute_timeline_value;
 }
 
 void Device::DestroyDeletedResources(u32 frame)
@@ -7737,7 +7908,7 @@ u64 Device::FlushUploads()
             .deviceIndex = 0,
         },
     };
-    upload_queue.Submit(*this, cmd, {}, signals);
+    upload_queue.Submit(cmd, graphics_timeline_value, {}, signals);
 
     frame_data[last_frame_index].last_graphics_value = last_upload_value;
     return last_upload_value;
