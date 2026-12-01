@@ -36,7 +36,7 @@ Everywhere else just include `gfx.h`.
 ## Requirements
 * A GPU and driver with Vulkan 1.3
 * The Vulkan SDK headers
-* A C++20 compiler, tested with MSVC on Windows
+* A C++20 compiler
 
 Optional: GLFW, VMA, SPIRV-Reflect and glm.
 
@@ -120,7 +120,7 @@ Define these before including `gfx.h`
 
 | Option | Default | |
 |---|---|---|
-| `GFX_WINDOW_WIN32` / `GFX_WINDOW_GLFW` | headless | Window type of `DeviceConfig::window` |
+| `GFX_WINDOW_WIN32` / `GFX_WINDOW_GLFW` | headless | Window pointer |
 | `GFX_DEBUG` | on unless `NDEBUG` | Debug checks and logging |
 | `GFX_ENABLE_VALIDATION` | `GFX_DEBUG` | Validation layer, debug names and labels |
 | `GFX_USE_SPIRV_REFLECT` | off | Shader reflection, `GFX_LAYOUT` checks against shaders |
@@ -135,15 +135,8 @@ Include `gfx_bindless.h` from shaders: it declares the bindless arrays for GLSL
 
 If you want to use layout validation, include `gfx_shared.h` from C++ and GLSL
 
-## Performance
-CPU time to record and submit a frame compared to NVRHI, Slang RHI and Filament.
-
-<p align="center">
-  <img src="images/perf.png" width="98%" alt="performance">
-</p>
-
 ## Samples
-`samples/triangle` Vulkan triangle in 68 lines
+`samples/triangle` Vulkan triangle in 66 lines
 
 `samples/pathtracer` GPU path tracer
 
@@ -151,8 +144,16 @@ CPU time to record and submit a frame compared to NVRHI, Slang RHI and Filament.
 
 
 ## Building the samples
-Requires the Vulkan SDK (`VULKAN_SDK` set) and Visual Studio 2022+
+Compiled executables go to `bin/x64/Release/<sample>/`
+
+### Windows
+
+Requires the Vulkan SDK and Visual Studio 2022+
 
 Run `samples\build_samples.bat`
 
-Compiled executables go to `bin/x64/Release/<sample>/`
+### Linux
+
+Requires the Vulkan headers, glslc, GLFW, SPIRV-Reflect and a C++20 compiler
+
+Run `samples/build_samples.sh`

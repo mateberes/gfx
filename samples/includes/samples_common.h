@@ -7,6 +7,11 @@
 #ifndef GFX_LOG_FN
 #define GFX_LOG_FN gfx::GFX_Log
 #endif
+#ifdef _WIN32
+#define GFX_WINDOW_WIN32
+#else
+#define GFX_WINDOW_GLFW
+#endif
 #include "gfx.h"
 #include "gfx_shared.h"
 
@@ -21,9 +26,14 @@
 #define CGLTF_IMPLEMENTATION
 #include "cgltf.h"
 
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#else
+#define GLFW_INCLUDE_NONE
+#include <GLFW/glfw3.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -46,8 +56,8 @@ inline std::vector<uint8_t> ReadFile(const char* path)
 {
     std::vector<uint8_t> bytes;
 
-    FILE* file = nullptr;
-    if (fopen_s(&file, path, "rb") != 0 || !file)
+    FILE* file = fopen(path, "rb");
+    if (!file)
         return bytes;
 
     fseek(file, 0, SEEK_END);
@@ -186,6 +196,7 @@ struct Window
         Close();
     }
 
+#ifdef _WIN32
     static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
     {
         if (message == WM_NCCREATE)
@@ -245,9 +256,11 @@ struct Window
 
         return DefWindowProcA(hwnd, message, wparam, lparam);
     }
+#endif
 
     bool Initialize(uint32_t width, uint32_t height, const char* title_text)
     {
+#ifdef _WIN32
         const HINSTANCE instance = GetModuleHandleA(nullptr);
 
         const WNDCLASSEXA window_class =
@@ -276,8 +289,17 @@ struct Window
         if (!hwnd)
             return false;
 
-        title = title_text;
         ShowWindow(hwnd, SW_SHOW);
+#else
+        if (!glfwInit())
+            return false;
+
+        glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+        window = glfwCreateWindow(static_cast<int>(width), static_cast<int>(height), title_text, nullptr, nullptr);
+        if (!window)
+            return false;
+#endif
+        title = title_text;
         return true;
     }
 
@@ -297,17 +319,30 @@ struct Window
             snprintf(pass, sizeof(pass), " | %s %.2f ms", timing.name, milliseconds);
             text += pass;
         }
+#ifdef _WIN32
         SetWindowTextA(hwnd, text.c_str());
+#else
+        glfwSetWindowTitle(window, text.c_str());
+#endif
     }
 
     void Close()
     {
+#ifdef _WIN32
         if (hwnd)
         {
             DestroyWindow(hwnd);
             hwnd = nullptr;
         }
         UnregisterClassA(WINDOW_CLASS_NAME, GetModuleHandleA(nullptr));
+#else
+        if (window)
+        {
+            glfwDestroyWindow(window);
+            window = nullptr;
+        }
+        glfwTerminate();
+#endif
     }
 
     void PollEvents()
@@ -315,12 +350,30 @@ struct Window
         mouse_delta_x = 0;
         mouse_delta_y = 0;
 
+#ifdef _WIN32
         MSG msg = {};
         while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE))
         {
             TranslateMessage(&msg);
             DispatchMessageA(&msg);
         }
+#else
+        glfwPollEvents();
+        if (glfwWindowShouldClose(window) || glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS)
+            is_open = false;
+
+        f64 x = 0.0;
+        f64 y = 0.0;
+        glfwGetCursorPos(window, &x, &y);
+        mouse_look = glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
+        if (mouse_look)
+        {
+            mouse_delta_x = static_cast<int32_t>(x) - mouse_x;
+            mouse_delta_y = static_cast<int32_t>(y) - mouse_y;
+        }
+        mouse_x = static_cast<int32_t>(x);
+        mouse_y = static_cast<int32_t>(y);
+#endif
     }
 
     bool IsOpen()
@@ -329,17 +382,32 @@ struct Window
         return is_open;
     }
 
+#ifdef _WIN32
     HWND GetHandle() const
     {
         return hwnd;
     }
+#else
+    GLFWwindow* GetHandle() const
+    {
+        return window;
+    }
+#endif
 
     bool IsKeyDown(char key) const
     {
+#ifdef _WIN32
         return keys[static_cast<uint8_t>(key)];
+#else
+        return glfwGetKey(window, key) == GLFW_PRESS;
+#endif
     }
 
+#ifdef _WIN32
     HWND hwnd = nullptr;
+#else
+    GLFWwindow* window = nullptr;
+#endif
     std::string title;
     std::chrono::steady_clock::time_point last_title_update = {};
     bool is_open = true;
@@ -477,7 +545,7 @@ inline void ReadMaterial(const cgltf_material& material, const std::string& fold
     if (texture)
     {
         std::string texture_path = folder + texture->image->uri;
-        if (GetFileAttributesA(texture_path.c_str()) == INVALID_FILE_ATTRIBUTES)
+        if (!std::filesystem::exists(texture_path))
             texture_path = texture_path.substr(0, texture_path.find_last_of('.')) + ".dds";
 
         const u32 texture_index = static_cast<u32>(std::find(textures.begin(), textures.end(), texture_path) - textures.begin());

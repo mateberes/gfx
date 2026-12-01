@@ -1,5 +1,4 @@
 #define GFX_IMPLEMENTATION
-#define GFX_WINDOW_WIN32
 #include "includes/samples_common.h"
 #include "gfx.h"
 
