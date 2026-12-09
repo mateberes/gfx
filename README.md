@@ -111,7 +111,7 @@ cmd.SetGlobalConstants(FrameData{ .view_projection = view_projection, .camera_po
 ```glsl
 #include "shared.h"
 
-layout(set = 1, binding = 0) uniform Globals { FrameData frame; };
+GFX_GLOBAL(FrameData, frame)
 ```
 `GFX_LAYOUT` checks the std430 layout at compile time and against the shader at runtime
 

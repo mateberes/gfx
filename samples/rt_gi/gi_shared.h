@@ -95,10 +95,8 @@ struct CompositeConstants
 GFX_LAYOUT(CompositeConstants, GFX_MEMBERS(direct_index, diffuse_albedo_index, specular_albedo_index, diffuse_index, specular_index, exposure))
 
 #ifndef __cplusplus
-layout(set = 1, binding = 0) uniform Globals
-{
-    FrameData frame;
-};
+
+GFX_GLOBAL(FrameData, frame)
 
 const vec3 LUMINANCE_WEIGHTS = vec3(0.2126, 0.7152, 0.0722);
 

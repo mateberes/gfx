@@ -548,17 +548,20 @@ void ValidateGlobalLayout(CommandBuffer& cmd)
     static_assert(ALIGNMENT == gfx::GetShaderTypeInfo<TYPE>().alignment, "GFX_BUFFER(" #NAME "): alignment must be std430: " #TYPE);
 
 #define GFX_RW_BUFFER(NAME, TYPE, MEMBER, ALIGNMENT) GFX_BUFFER(NAME, TYPE, MEMBER, ALIGNMENT)
+#define GFX_GLOBAL(TYPE, NAME)
 
 using namespace gfx::shader;
 
 #else
 
 #extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 
 #define GFX_LAYOUT(TYPE, MEMBERS)
 #define GFX_BUFFER(NAME, TYPE, MEMBER, ALIGNMENT) layout(buffer_reference, std430, buffer_reference_align = ALIGNMENT) readonly buffer NAME { TYPE MEMBER[]; };
 #define GFX_RW_BUFFER(NAME, TYPE, MEMBER, ALIGNMENT) layout(buffer_reference, std430, buffer_reference_align = ALIGNMENT) buffer NAME { TYPE MEMBER[]; };
+#define GFX_GLOBAL(TYPE, NAME) layout(std430, set = 1, binding = 0) uniform Globals { TYPE NAME; };
 
 #endif
 

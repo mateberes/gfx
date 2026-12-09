@@ -98,7 +98,7 @@
 #include <glm/glm.hpp>
 #endif
 
-#define VK_CHECK(x)                                                                                                                                                                                    \
+#define GFX_CHECK(x)                                                                                                                                                                                    \
     do                                                                                                                                                                                                 \
     {                                                                                                                                                                                                  \
         const VkResult check_result = x;                                                                                                                                                                 \
@@ -887,6 +887,7 @@ enum class TextureUsage : u8
     InputAttachment = 1 << 1,
     Attachment = 1 << 2,
     Storage = 1 << 3,
+    Bindless = 1 << 4,
 };
 GFX_ENUM_FLAGS(TextureUsage);
 
@@ -1332,7 +1333,7 @@ enum class StageAccess : u64
     AccelerationStructureRead = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR,
     AccelerationStructureWrite = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
     ShaderBindingTableRead = VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR,
-    AllWrites = ShaderWrite | ColorWrite | DepthStencilWrite | TransferWrite | HostWrite,
+    AllWrites = ShaderWrite | ColorWrite | DepthStencilWrite | TransferWrite | HostWrite | AccelerationStructureWrite,
 };
 GFX_ENUM_FLAGS(StageAccess);
 
@@ -1764,9 +1765,9 @@ struct Texture
     u32 num_samples = 1;
     u32 base_mip_level = 0;
     u32 base_array_layer = 0;
+    u32 num_views = 0;
     Handle<Sampler> sampler;
     Handle<Texture> parent;
-    bool bindless = false;
 };
 
 struct ShaderDesc
@@ -2255,7 +2256,7 @@ struct AccelerationStructureDesc
     AccelerationLevel level = AccelerationLevel::Bottom;
     AccelerationBuild build = AccelerationBuild::FastTrace;
     AccelerationStructureGeometry geometry = {};
-    u32 max_instances = 0;
+    u32 max_instances = 1;
 };
 
 struct AccelerationStructureInstance
@@ -2748,6 +2749,14 @@ struct alignas(128) Device
         }
     }
 
+    GFX_FORCEINLINE VkInstance GetVkInstance() const { return vk_instance; }
+    
+    GFX_FORCEINLINE VkPhysicalDevice GetVkPhysicalDevice() const { return vk_physical_device; }
+    
+    GFX_FORCEINLINE VkDevice GetVkDevice() const { return vk_device; }
+    
+    GFX_FORCEINLINE VkQueue GetVkQueue(QueueType queue_type = QueueType::Graphics) const { return queue_type == QueueType::Compute ? compute_queue.vk_queue : graphics_queue.vk_queue; }
+
     const Swapchain& GetSwapchain() const
     {
         GFX_ASSERT(swapchain.vk_swapchain && "No swapchain");
@@ -3138,7 +3147,7 @@ GpuAllocation GpuAllocator::AllocateBuffer(Device& device, VkBuffer buffer, Memo
     const bool dedicated = dedicated_requirements.prefersDedicatedAllocation || dedicated_requirements.requiresDedicatedAllocation;
     const GpuAllocation allocation = Allocate(device, requirements.memoryRequirements, dedicated, memory_type_index, false, dedicated_info);
 
-    VK_CHECK(vkBindBufferMemory(device.vk_device, buffer, allocation.vk_memory, allocation.offset));
+    GFX_CHECK(vkBindBufferMemory(device.vk_device, buffer, allocation.vk_memory, allocation.offset));
     return allocation;
 }
 
@@ -3173,7 +3182,7 @@ GpuAllocation GpuAllocator::AllocateTexture(Device& device, VkImage image, Memor
     const bool dedicated = dedicated_requirements.prefersDedicatedAllocation || dedicated_requirements.requiresDedicatedAllocation;
     const GpuAllocation allocation = Allocate(device, requirements.memoryRequirements, dedicated, memory_type_index, true, dedicated_info);
 
-    VK_CHECK(vkBindImageMemory(device.vk_device, image, allocation.vk_memory, allocation.offset));
+    GFX_CHECK(vkBindImageMemory(device.vk_device, image, allocation.vk_memory, allocation.offset));
     return allocation;
 }
 
@@ -3354,7 +3363,7 @@ MemoryBlock GpuAllocator::AllocateMemory(Device& device, u64 size, u32 memory_ty
     if (property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
     {
         void* mapped = nullptr;
-        VK_CHECK(vkMapMemory(device.vk_device, block.vk_memory, 0, VK_WHOLE_SIZE, 0, &mapped));
+        GFX_CHECK(vkMapMemory(device.vk_device, block.vk_memory, 0, VK_WHOLE_SIZE, 0, &mapped));
         block.mapped_memory = static_cast<u8*>(mapped);
     }
 
@@ -3476,7 +3485,7 @@ void BindlessResourcePool::CreateDescriptorSet(Device& device)
         .bindingCount = num_binding_slots,
         .pBindings = bindings.data(),
     };
-    VK_CHECK(vkCreateDescriptorSetLayout(device.vk_device, &create_info, nullptr, &bindless_layout));
+    GFX_CHECK(vkCreateDescriptorSetLayout(device.vk_device, &create_info, nullptr, &bindless_layout));
 
     std::array<VkDescriptorPoolSize, BindingSlot::MAX> pool_sizes =
     {{
@@ -3494,7 +3503,7 @@ void BindlessResourcePool::CreateDescriptorSet(Device& device)
         .poolSizeCount = num_binding_slots,
         .pPoolSizes = pool_sizes.data(),
     };
-    VK_CHECK(vkCreateDescriptorPool(device.vk_device, &pool_create_info, nullptr, &bindless_pool));
+    GFX_CHECK(vkCreateDescriptorPool(device.vk_device, &pool_create_info, nullptr, &bindless_pool));
 
     const VkDescriptorSetAllocateInfo allocate_info{
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
@@ -3503,7 +3512,7 @@ void BindlessResourcePool::CreateDescriptorSet(Device& device)
         .descriptorSetCount = 1,
         .pSetLayouts = &bindless_layout,
     };
-    VK_CHECK(vkAllocateDescriptorSets(device.vk_device, &allocate_info, &bindless_descriptor_set));
+    GFX_CHECK(vkAllocateDescriptorSets(device.vk_device, &allocate_info, &bindless_descriptor_set));
 }
 
 void BindlessResourcePool::CreateBindlessLayout(Device& device)
@@ -3524,7 +3533,7 @@ void BindlessResourcePool::CreateBindlessLayout(Device& device)
         .bindingCount = 1,
         .pBindings = &uniform_binding,
     };
-    VK_CHECK(vkCreateDescriptorSetLayout(device.vk_device, &layout_info, nullptr, &uniform_layout));
+    GFX_CHECK(vkCreateDescriptorSetLayout(device.vk_device, &layout_info, nullptr, &uniform_layout));
 
     const VkDescriptorPoolSize pool_size =
     {
@@ -3541,7 +3550,7 @@ void BindlessResourcePool::CreateBindlessLayout(Device& device)
         .poolSizeCount = 1,
         .pPoolSizes = &pool_size,
     };
-    VK_CHECK(vkCreateDescriptorPool(device.vk_device, &pool_info, nullptr, &uniform_pool));
+    GFX_CHECK(vkCreateDescriptorPool(device.vk_device, &pool_info, nullptr, &uniform_pool));
 
     const VkDescriptorSetAllocateInfo uniform_allocate_info =
     {
@@ -3551,7 +3560,7 @@ void BindlessResourcePool::CreateBindlessLayout(Device& device)
         .descriptorSetCount = 1,
         .pSetLayouts = &uniform_layout,
     };
-    VK_CHECK(vkAllocateDescriptorSets(device.vk_device, &uniform_allocate_info, &uniform_descriptor_set));
+    GFX_CHECK(vkAllocateDescriptorSets(device.vk_device, &uniform_allocate_info, &uniform_descriptor_set));
 
     const VkDescriptorBufferInfo buffer_info =
     {
@@ -3593,7 +3602,7 @@ void BindlessResourcePool::CreateBindlessLayout(Device& device)
         .pPushConstantRanges = &push_range,
     };
 
-    VK_CHECK(vkCreatePipelineLayout(device.vk_device, &pipeline_layout_info, nullptr, &pipeline_layout));
+    GFX_CHECK(vkCreatePipelineLayout(device.vk_device, &pipeline_layout_info, nullptr, &pipeline_layout));
 }
 
 void BindlessResourcePool::CreateNullResources(Device& device)
@@ -3850,6 +3859,7 @@ void Swapchain::Destroy(Device& device)
         const Texture* tex = device.texture_pool.GetPtr(texture);
         if (tex != nullptr)
         {
+            GFX_ASSERT(tex->num_views == 0 && "destroy texture views before swapchain");
             vkDestroyImageView(device.vk_device, tex->vk_image_view, nullptr);
             device.texture_pool.Free(texture);
             device.texture_pool.Release(texture.Index());
@@ -4259,19 +4269,22 @@ bool Texture::PrepareBarrier(TextureState new_state, VkImageMemoryBarrier2& barr
 
     const bool only_reads = owner.state == new_state && !(owner.access & StageAccess::AllWrites) && !(new_access & StageAccess::AllWrites);
     const bool new_reader = (static_cast<u64>(new_stages) & ~static_cast<u64>(owner.stages)) != 0 || (static_cast<u64>(new_access) & ~static_cast<u64>(owner.access)) != 0;
-    if (only_reads && (!new_reader || owner.stages == PipelineStage::None))
+    if (owner.state == new_state && (owner.stages == PipelineStage::None || (only_reads && !new_reader)))
     {
         owner.stages |= new_stages;
         owner.access |= new_access;
         return false;
     }
 
+    const PipelineStage src_stages = (owner.stages == PipelineStage::None && owner.state != TextureState::Undefined) ? PipelineStage::AllCommands : owner.stages;
+    const StageAccess src_access = static_cast<StageAccess>(static_cast<u64>(owner.access) & static_cast<u64>(StageAccess::AllWrites));
+
     barrier =
     {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
         .pNext = nullptr,
-        .srcStageMask = static_cast<VkPipelineStageFlags2>(owner.stages),
-        .srcAccessMask = static_cast<VkAccessFlags2>(owner.access),
+        .srcStageMask = static_cast<VkPipelineStageFlags2>(src_stages),
+        .srcAccessMask = static_cast<VkAccessFlags2>(src_access),
         .dstStageMask = static_cast<VkPipelineStageFlags2>(new_stages),
         .dstAccessMask = static_cast<VkAccessFlags2>(new_access),
         .oldLayout = GetTextureStateInfo(owner.state).layout,
@@ -4362,11 +4375,11 @@ void CommandBuffer::SetGlobalConstants(const void* data, u32 size) const
 void CommandBuffer::BindPipeline(Handle<Pipeline> pipeline, BindPoint bind_point)
 {
     GFX_ASSERT((bind_point != BindPoint::Graphics || queue_type == QueueType::Graphics) && "graphics pipeline in compute only queue");
-    if (current_pipeline == pipeline)
-        return;
-
-    current_pipeline = pipeline;
-    vkCmdBindPipeline(vk_cmd_buffer, ToVkPipelineBindPoint(bind_point), pipeline->vk_pipeline);
+    if (current_pipeline != pipeline)
+    {
+        current_pipeline = pipeline;
+        vkCmdBindPipeline(vk_cmd_buffer, ToVkPipelineBindPoint(bind_point), pipeline->vk_pipeline);
+    }
 
 #if GFX_DEBUG
     if (bind_point == BindPoint::Graphics && current_render_pass_type == RenderPassType::Graphics)
@@ -5303,7 +5316,7 @@ void CommandQueue::Initialize(Device& device, u32 family, u32 max_slots, VkSemap
         .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
         .queueFamilyIndex = queue_family,
     };
-    VK_CHECK(vkCreateCommandPool(device.vk_device, &pool_info, nullptr, &vk_command_pool));
+    GFX_CHECK(vkCreateCommandPool(device.vk_device, &pool_info, nullptr, &vk_command_pool));
 
     vk_cmd_buffers.resize(max_slots);
     const VkCommandBufferAllocateInfo alloc_info =
@@ -5313,7 +5326,7 @@ void CommandQueue::Initialize(Device& device, u32 family, u32 max_slots, VkSemap
         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
         .commandBufferCount = max_slots,
     };
-    VK_CHECK(vkAllocateCommandBuffers(device.vk_device, &alloc_info, vk_cmd_buffers.data()));
+    GFX_CHECK(vkAllocateCommandBuffers(device.vk_device, &alloc_info, vk_cmd_buffers.data()));
 
     slot_timeline_values.resize(max_slots);
     pending_barriers.resize(max_slots);
@@ -5348,11 +5361,11 @@ CommandBuffer CommandQueue::Acquire(Device& device)
         .pSemaphores = &completion_semaphore,
         .pValues = &slot_timeline_values[slot],
     };
-    VK_CHECK(vkWaitSemaphores(device.vk_device, &wait_info, UINT64_MAX));
+    GFX_CHECK(vkWaitSemaphores(device.vk_device, &wait_info, UINT64_MAX));
     slot_timeline_values[slot] = UINT64_MAX;
 
     const VkCommandBuffer cmd = vk_cmd_buffers[slot];
-    VK_CHECK(vkResetCommandBuffer(cmd, 0));
+    GFX_CHECK(vkResetCommandBuffer(cmd, 0));
     ++num_open_command_buffers;
 
     const VkCommandBufferBeginInfo begin =
@@ -5362,7 +5375,7 @@ CommandBuffer CommandQueue::Acquire(Device& device)
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
         .pInheritanceInfo = nullptr
     };
-    VK_CHECK(vkBeginCommandBuffer(cmd, &begin));
+    GFX_CHECK(vkBeginCommandBuffer(cmd, &begin));
 
     CommandBuffer cmd_buf{};
     cmd_buf.device = &device;
@@ -5384,7 +5397,7 @@ void CommandQueue::End(const CommandBuffer& cmd, u64 timeline_value)
     GFX_ASSERT(num_open_command_buffers > 0 && "double submit");
 
     cmd.FlushBarriers();
-    VK_CHECK(vkEndCommandBuffer(cmd.vk_cmd_buffer));
+    GFX_CHECK(vkEndCommandBuffer(cmd.vk_cmd_buffer));
     --num_open_command_buffers;
     slot_timeline_values[cmd.cmd_slot_idx] = timeline_value;
 }
@@ -5419,7 +5432,7 @@ void CommandQueue::Submit(const CommandBuffer& cmd, u64 timeline_value, Span<VkS
         .signalSemaphoreInfoCount = static_cast<u32>(signals.size()),
         .pSignalSemaphoreInfos = signals.data(),
     };
-    VK_CHECK(vkQueueSubmit2(vk_queue, 1, &info, nullptr));
+    GFX_CHECK(vkQueueSubmit2(vk_queue, 1, &info, nullptr));
 }
 
 void UploadRing::Initialize(Device& device, VkSemaphore semaphore)
@@ -5541,10 +5554,9 @@ void UploadRing::WriteTexture(Device& device, Handle<Texture> destination, const
     }
     copies.back().upload_end = true;
 
-    const TextureStateInfo final_info = GetTextureStateInfo(final_state);
     texture.state = final_state;
-    texture.stages = final_info.stages;
-    texture.access = final_info.access;
+    texture.stages = PipelineStage::None;
+    texture.access = StageAccess::None;
 }
 
 void UploadRing::WriteShaderBindingTable(Device& device, const Pipeline& pipeline)
@@ -5565,7 +5577,7 @@ void UploadRing::WriteShaderBindingTable(Device& device, const Pipeline& pipelin
         const u64 region_offset = ring_offset + (region.deviceAddress - target.vk_device_address);
         for (u64 offset = 0; offset < region.size; offset += region.stride)
         {
-            VK_CHECK(device.ray_tracing_functions.get_shader_group_handles(device.vk_device, pipeline.vk_pipeline, group, 1, handle_size, data + region_offset + offset));
+            GFX_CHECK(device.ray_tracing_functions.get_shader_group_handles(device.vk_device, pipeline.vk_pipeline, group, 1, handle_size, data + region_offset + offset));
             ++group;
         }
     }
@@ -5662,7 +5674,7 @@ void UploadRing::WaitForSpace(Device& device, u64 required_tail)
 
     const Batch& batch = batches[(first_batch + count - 1) % MAX_BATCHES];
     u64 completed = 0;
-    VK_CHECK(vkGetSemaphoreCounterValue(device.vk_device, timeline, &completed));
+    GFX_CHECK(vkGetSemaphoreCounterValue(device.vk_device, timeline, &completed));
     if (completed < batch.value)
     {
         const VkSemaphoreWaitInfo wait_info =
@@ -5674,7 +5686,7 @@ void UploadRing::WaitForSpace(Device& device, u64 required_tail)
             .pSemaphores = &timeline,
             .pValues = &batch.value,
         };
-        VK_CHECK(vkWaitSemaphores(device.vk_device, &wait_info, UINT64_MAX));
+        GFX_CHECK(vkWaitSemaphores(device.vk_device, &wait_info, UINT64_MAX));
     }
 
     tail = batch.end;
@@ -5764,9 +5776,9 @@ Device::Device(const DeviceConfig& config, u32 device_index) : device_index(devi
             .hinstance = GetModuleHandleW(nullptr),
             .hwnd = static_cast<HWND>(config.window),
         };
-        VK_CHECK(vkCreateWin32SurfaceKHR(vk_instance, &surface_info, nullptr, &vk_surface));
+        GFX_CHECK(vkCreateWin32SurfaceKHR(vk_instance, &surface_info, nullptr, &vk_surface));
 #elif defined(GFX_WINDOW_GLFW)
-        VK_CHECK(glfwCreateWindowSurface(vk_instance, static_cast<GLFWwindow*>(config.window), nullptr, &vk_surface));
+        GFX_CHECK(glfwCreateWindowSurface(vk_instance, static_cast<GLFWwindow*>(config.window), nullptr, &vk_surface));
 #else
         GFX_LOG_FATAL("Unsupported window system");
 #endif
@@ -5923,7 +5935,7 @@ Handle<ShaderModule> Device::CreateShader(const ShaderDesc& desc)
     const VkResult result = vkCreateShaderModule(vk_device, &shader_info, nullptr, &vk_module);
     if (result != VK_SUCCESS)
     {
-        GFX_LOG_ERROR("Failed to create Vulkan shader '%s' (%s)", desc.debug_name, string_VkResult(result));
+        GFX_LOG_ERROR("Failed to create Vulkan shader '%s' (%s)", desc.debug_name ? desc.debug_name : "", string_VkResult(result));
         return {};
     }
 
@@ -5963,19 +5975,6 @@ Handle<ShaderModule> Device::CreateShader(const ShaderDesc& desc)
 
 Handle<Pipeline> Device::CreatePipeline(const PipelineDesc& desc)
 {
-    Handle<Pipeline> handle = pipeline_pool.Alloc();
-    Pipeline& pipeline = handle.Get();
-    pipeline.vk_pipeline_layout = bindless_resource_pool.pipeline_layout;
-
-#if GFX_USE_SPIRV_REFLECT
-    const Handle<ShaderModule> stage_shaders[] = {desc.VS, desc.FS, desc.GS, desc.TS, desc.MS};
-    for (const Handle<ShaderModule> shader : stage_shaders)
-    {
-        if (shader.IsValid())
-            ReflectPipelineStage(pipeline, shader.Get());
-    }
-#endif
-
     VkPipelineVertexInputStateCreateInfo vertex_input_state =
     {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
@@ -6127,17 +6126,8 @@ Handle<Pipeline> Device::CreatePipeline(const PipelineDesc& desc)
         .stencilAttachmentFormat = static_cast<VkFormat>(desc.stencil_format),
     };
 
-#if GFX_DEBUG
-    pipeline.num_color_targets = num_color_targets;
-    for (u32 i = 0; i < num_color_targets; ++i)
-        pipeline.color_formats[i] = desc.color_targets[i].format;
-
-    pipeline.depth_format = desc.depth_format;
-    pipeline.stencil_format = desc.stencil_format;
-#endif
-
     u32 num_stage = 0;
-    Handle<ShaderModule> shaders[] = {desc.VS, desc.FS, desc.CS, desc.GS, desc.TS, desc.MS};
+    const Handle<ShaderModule> shaders[] = {desc.VS, desc.FS, desc.GS, desc.TS, desc.MS};
     VkPipelineShaderStageCreateInfo stages[8] = {};
 
     for (const Handle<ShaderModule> shader : shaders)
@@ -6180,7 +6170,35 @@ Handle<Pipeline> Device::CreatePipeline(const PipelineDesc& desc)
         .basePipelineIndex = 0,
     };
 
-    VK_CHECK(vkCreateGraphicsPipelines(vk_device, nullptr, 1, &pipeline_info, nullptr, &pipeline.vk_pipeline));
+    VkPipeline vk_pipeline = nullptr;
+    const VkResult result = vkCreateGraphicsPipelines(vk_device, nullptr, 1, &pipeline_info, nullptr, &vk_pipeline);
+    if (result != VK_SUCCESS)
+    {
+        GFX_LOG_ERROR("Failed to create graphics pipeline '%s' (%s)", desc.debug_name ? desc.debug_name : "", string_VkResult(result));
+        return {};
+    }
+
+    Handle<Pipeline> handle = pipeline_pool.Alloc();
+    Pipeline& pipeline = handle.Get();
+    pipeline.vk_pipeline = vk_pipeline;
+    pipeline.vk_pipeline_layout = bindless_resource_pool.pipeline_layout;
+
+#if GFX_USE_SPIRV_REFLECT
+    for (const Handle<ShaderModule> shader : shaders)
+    {
+        if (shader.IsValid())
+            ReflectPipelineStage(pipeline, shader.Get());
+    }
+#endif
+
+#if GFX_DEBUG
+    pipeline.num_color_targets = num_color_targets;
+    for (u32 i = 0; i < num_color_targets; ++i)
+        pipeline.color_formats[i] = desc.color_targets[i].format;
+
+    pipeline.depth_format = desc.depth_format;
+    pipeline.stencil_format = desc.stencil_format;
+#endif
 
     if (desc.debug_name)
     {
@@ -6192,15 +6210,6 @@ Handle<Pipeline> Device::CreatePipeline(const PipelineDesc& desc)
 
 Handle<Pipeline> Device::CreateComputePipeline(const PipelineDesc& desc)
 {
-    Handle<Pipeline> handle = pipeline_pool.Alloc();
-    Pipeline& pipeline = handle.Get();
-    pipeline.vk_pipeline_layout = bindless_resource_pool.pipeline_layout;
-    pipeline.local_group_size = desc.CS->shader_meta_data.local_group_size;
-
-#if GFX_USE_SPIRV_REFLECT
-    ReflectPipelineStage(pipeline, desc.CS.Get());
-#endif
-
     const VkPipelineShaderStageCreateInfo stage =
     {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -6223,7 +6232,23 @@ Handle<Pipeline> Device::CreateComputePipeline(const PipelineDesc& desc)
         .basePipelineIndex = 0,
     };
 
-    VK_CHECK(vkCreateComputePipelines(vk_device, nullptr, 1, &create_info, nullptr, &pipeline.vk_pipeline));
+    VkPipeline vk_pipeline = nullptr;
+    const VkResult result = vkCreateComputePipelines(vk_device, nullptr, 1, &create_info, nullptr, &vk_pipeline);
+    if (result != VK_SUCCESS)
+    {
+        GFX_LOG_ERROR("Failed to create compute pipeline '%s' (%s)", desc.debug_name ? desc.debug_name : "", string_VkResult(result));
+        return {};
+    }
+
+    Handle<Pipeline> handle = pipeline_pool.Alloc();
+    Pipeline& pipeline = handle.Get();
+    pipeline.vk_pipeline = vk_pipeline;
+    pipeline.vk_pipeline_layout = bindless_resource_pool.pipeline_layout;
+    pipeline.local_group_size = desc.CS->shader_meta_data.local_group_size;
+
+#if GFX_USE_SPIRV_REFLECT
+    ReflectPipelineStage(pipeline, desc.CS.Get());
+#endif
 
     if (desc.debug_name)
     {
@@ -6239,10 +6264,6 @@ Handle<Pipeline> Device::CreateRayTracingPipeline(const RayTracingPipelineDesc& 
     GFX_ASSERT(desc.max_recursion <= ray_tracing_properties.maxRayRecursionDepth);
     GFX_ASSERT(desc.ray_miss.size() <= MAX_RAY_MISS_SHADERS && "too many miss shaders");
     GFX_ASSERT(desc.hit_groups.size() <= MAX_HIT_GROUPS && "too many hit groups");
-
-    Handle<Pipeline> handle = pipeline_pool.Alloc();
-    Pipeline& pipeline = handle.Get();
-    pipeline.vk_pipeline_layout = bindless_resource_pool.pipeline_layout;
 
     const u64 num_miss = desc.ray_miss.size();
     const u64 num_hit = desc.hit_groups.size();
@@ -6301,9 +6322,6 @@ Handle<Pipeline> Device::CreateRayTracingPipeline(const RayTracingPipelineDesc& 
     for (u32 i = 0; i < num_shaders; ++i)
     {
         const ShaderModule& shader = shaders[i].Get();
-#if GFX_USE_SPIRV_REFLECT
-        ReflectPipelineStage(pipeline, shader);
-#endif
         stages[i] =
         {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -6323,7 +6341,24 @@ Handle<Pipeline> Device::CreateRayTracingPipeline(const RayTracingPipelineDesc& 
         .maxPipelineRayRecursionDepth = desc.max_recursion,
         .layout = bindless_resource_pool.pipeline_layout,
     };
-    VK_CHECK(ray_tracing_functions.create_pipelines(vk_device, nullptr, nullptr, 1, &create_info, nullptr, &pipeline.vk_pipeline));
+
+    VkPipeline vk_pipeline = nullptr;
+    const VkResult result = ray_tracing_functions.create_pipelines(vk_device, nullptr, nullptr, 1, &create_info, nullptr, &vk_pipeline);
+    if (result != VK_SUCCESS)
+    {
+        GFX_LOG_ERROR("Failed to create ray tracing pipeline '%s' (%s)", desc.debug_name ? desc.debug_name : "", string_VkResult(result));
+        return {};
+    }
+
+    Handle<Pipeline> handle = pipeline_pool.Alloc();
+    Pipeline& pipeline = handle.Get();
+    pipeline.vk_pipeline = vk_pipeline;
+    pipeline.vk_pipeline_layout = bindless_resource_pool.pipeline_layout;
+
+#if GFX_USE_SPIRV_REFLECT
+    for (u32 i = 0; i < num_shaders; ++i)
+        ReflectPipelineStage(pipeline, shaders[i].Get());
+#endif
 
     const u32 handle_size = ray_tracing_properties.shaderGroupHandleSize;
     const u64 handle_stride = AlignUpToMultiple(handle_size, ray_tracing_properties.shaderGroupHandleAlignment);
@@ -6434,10 +6469,10 @@ Handle<Buffer> Device::CreateBuffer(const BufferDesc& desc)
     }
 
     VmaAllocationInfo alloc_info = {};
-    VK_CHECK(vmaCreateBufferWithAlignment(vma_allocator, &buffer_create_info, &vma_alloc_info, min_alignment, &buffer.vk_buffer, &buffer.vk_allocation, &alloc_info));
+    GFX_CHECK(vmaCreateBufferWithAlignment(vma_allocator, &buffer_create_info, &vma_alloc_info, min_alignment, &buffer.vk_buffer, &buffer.vk_allocation, &alloc_info));
     buffer.mapped_memory = alloc_info.pMappedData;
 #else
-    VK_CHECK(vkCreateBuffer(vk_device, &buffer_create_info, nullptr, &buffer.vk_buffer));
+    GFX_CHECK(vkCreateBuffer(vk_device, &buffer_create_info, nullptr, &buffer.vk_buffer));
     buffer.vk_allocation = gpu_allocator.AllocateBuffer(*this, buffer.vk_buffer, desc.memory_type, min_alignment);
     if (desc.memory_type != MemoryType::GPU)
         buffer.mapped_memory = buffer.vk_allocation.mapped_memory;
@@ -6560,10 +6595,10 @@ Handle<Texture> Device::CreateTexture(const TextureDesc& desc)
     };
 
     VmaAllocationInfo alloc_info{};
-    VK_CHECK(vmaCreateImage(vma_allocator, &image_info, &create_info, &texture.vk_image, &texture.vk_allocation, &alloc_info));
+    GFX_CHECK(vmaCreateImage(vma_allocator, &image_info, &create_info, &texture.vk_image, &texture.vk_allocation, &alloc_info));
     texture.allocated_size = alloc_info.size;
 #else
-    VK_CHECK(vkCreateImage(vk_device, &image_info, nullptr, &texture.vk_image));
+    GFX_CHECK(vkCreateImage(vk_device, &image_info, nullptr, &texture.vk_image));
     texture.vk_allocation = gpu_allocator.AllocateTexture(*this, texture.vk_image, desc.memory_type);
     texture.allocated_size = texture.vk_allocation.size;
 #endif
@@ -6572,9 +6607,9 @@ Handle<Texture> Device::CreateTexture(const TextureDesc& desc)
 
     texture.sampler = desc.sampler.IsValid() ? desc.sampler : GetSampler(DefaultSampler::LinearClamp);
 
-    texture.bindless = (desc.texture_usage & (TextureUsage::Sample | TextureUsage::Storage)) && !(texture.IsDepthTexture() && texture.IsStencilTexture());
-    if (texture.bindless)
+    if ((desc.texture_usage & (TextureUsage::Sample | TextureUsage::Storage)) && !(texture.IsDepthTexture() && texture.IsStencilTexture()))
     {
+        texture.texture_usage |= TextureUsage::Bindless;
         bindless_resource_pool.StoreTexture(*this, handle);
     }
 
@@ -6593,9 +6628,9 @@ Handle<Texture> Device::CreateTexture(const TextureDesc& desc)
 
 Handle<Texture> Device::CreateTextureView(const TextureViewDesc& desc)
 {
-    const Texture* source = texture_pool.GetPtr(desc.texture);
+    Texture* source = texture_pool.GetPtr(desc.texture);
     GFX_ASSERT(source);
-    const Texture& src = *source;
+    Texture& src = *source;
     GFX_ASSERT(desc.num_mipmaps > 0 && desc.start_mip_level + desc.num_mipmaps <= src.num_mipmaps && "view mips out of range");
     GFX_ASSERT(desc.num_layers > 0 && desc.start_array_layer + desc.num_layers <= src.num_layers && "view layers out of range");
 
@@ -6616,7 +6651,6 @@ Handle<Texture> Device::CreateTextureView(const TextureViewDesc& desc)
     texture_view.texture_format = src.texture_format;
     texture_view.vk_texture_usage_flags = src.vk_texture_usage_flags;
     texture_view.texture_usage = src.texture_usage;
-    texture_view.bindless = (src.texture_usage & (TextureUsage::Sample | TextureUsage::Storage)) && (!(src.IsDepthTexture() && src.IsStencilTexture()) || desc.aspect == TextureAspect::Depth || desc.aspect == TextureAspect::Stencil);
     texture_view.owner_queue_family = src.owner_queue_family;
     texture_view.num_mipmaps = desc.num_mipmaps;
     texture_view.num_layers = desc.num_layers;
@@ -6625,11 +6659,14 @@ Handle<Texture> Device::CreateTextureView(const TextureViewDesc& desc)
     texture_view.base_array_layer = src.base_array_layer + desc.start_array_layer;
     texture_view.sampler = src.sampler;
     texture_view.parent = src.parent.IsValid() ? src.parent : desc.texture;
+    Texture& parent = src.parent.IsValid() ? texture_pool.Get(src.parent) : src;
+    ++parent.num_views;
 
     texture_view.vk_image_view = CreateImageView(texture_view, desc.aspect);
 
-    if (texture_view.bindless)
+    if ((src.texture_usage & (TextureUsage::Sample | TextureUsage::Storage)) && (!(src.IsDepthTexture() && src.IsStencilTexture()) || desc.aspect == TextureAspect::Depth || desc.aspect == TextureAspect::Stencil))
     {
+        texture_view.texture_usage |= TextureUsage::Bindless;
         bindless_resource_pool.StoreTexture(*this, handle);
     }
 
@@ -6704,7 +6741,7 @@ Handle<AccelerationStructure> Device::CreateAccelerationStructure(const Accelera
         .size = sizes.accelerationStructureSize,
         .type = static_cast<VkAccelerationStructureTypeKHR>(desc.level),
     };
-    VK_CHECK(ray_tracing_functions.create_acceleration_structure(vk_device, &create_info, nullptr, &structure.vk_acceleration_structure));
+    GFX_CHECK(ray_tracing_functions.create_acceleration_structure(vk_device, &create_info, nullptr, &structure.vk_acceleration_structure));
 
     const VkAccelerationStructureDeviceAddressInfoKHR address_info =
     {
@@ -6797,14 +6834,24 @@ void Device::Destroy(Handle<Texture> handle)
         return;
     }
 
-    const bool view_only = texture->IsView();
+    if (texture->IsView())
+    {
+        Texture& parent = texture_pool.Get(texture->parent);
+        GFX_ASSERT(parent.num_views > 0);
+        --parent.num_views;
+    }
+    else
+    {
+        GFX_ASSERT(texture->num_views == 0 && "destroy texture views before parent");
+    }
+
     DeferDeletion(
     {
         .type = DeletionType::Texture,
         .index = handle.Index(),
-        .bindless = texture->bindless,
-        .allocation = view_only ? GpuAllocation{} : texture->vk_allocation,
-        .image = view_only ? nullptr : texture->vk_image,
+        .bindless = (texture->texture_usage & TextureUsage::Bindless),
+        .allocation = texture->IsView() ? GpuAllocation{} : texture->vk_allocation,
+        .image = texture->IsView() ? nullptr : texture->vk_image,
         .image_view = texture->vk_image_view,
     });
 
@@ -6867,17 +6914,17 @@ Frame Device::NewFrame()
         .pValues = values,
     };
 
-    VK_CHECK(vkWaitSemaphores(vk_device, &wait_info, UINT64_MAX));
+    GFX_CHECK(vkWaitSemaphores(vk_device, &wait_info, UINT64_MAX));
 
     FrameData& frame = frame_data[frame_index];
     DestroyDeletedResources(frame_index);
 
+    gpu_timings.clear();
     if (frame.num_timestamps > 0)
     {
-        VK_CHECK(vkGetQueryPoolResults(vk_device, frame.query_pool, 0, frame.num_timestamps, frame.num_timestamps * sizeof(u64), frame.timestamps.data(), sizeof(u64),
+        GFX_CHECK(vkGetQueryPoolResults(vk_device, frame.query_pool, 0, frame.num_timestamps, frame.num_timestamps * sizeof(u64), frame.timestamps.data(), sizeof(u64),
                                        VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
 
-        gpu_timings.clear();
         for (u32 i = 0; i < frame.num_timestamps; i += 2)
         {
             gpu_timings.push_back(
@@ -7057,7 +7104,7 @@ SyncPoint Device::Submit(const CommandBuffer& cmd, Span<const SyncPoint> waits, 
 bool Device::IsComplete(SyncPoint point) const
 {
     u64 completed = 0;
-    VK_CHECK(vkGetSemaphoreCounterValue(vk_device, point.semaphore, &completed));
+    GFX_CHECK(vkGetSemaphoreCounterValue(vk_device, point.semaphore, &completed));
     return completed >= point.value;
 }
 
@@ -7072,7 +7119,7 @@ void Device::WaitFor(SyncPoint point) const
         .pSemaphores = &point.semaphore,
         .pValues = &point.value,
     };
-    VK_CHECK(vkWaitSemaphores(vk_device, &wait_info, UINT64_MAX));
+    GFX_CHECK(vkWaitSemaphores(vk_device, &wait_info, UINT64_MAX));
 }
 
 void Device::WaitForUploads()
@@ -7186,6 +7233,7 @@ Handle<Texture> Device::GetSwapchainTexture()
         Texture& backbuffer = swapchain.GetCurrentTexture().Get();
         backbuffer.state = TextureState::Undefined;
         backbuffer.stages = PipelineStage::ColorOutput;
+        backbuffer.access = StageAccess::None;
     }
 
     return swapchain.GetCurrentTexture();
@@ -7382,7 +7430,7 @@ void Device::CreateInstance(const DeviceConfig& config)
         use_debug_utils = false;
         result = vkCreateInstance(&instance_info, nullptr, &vk_instance);
     }
-    VK_CHECK(result);
+    GFX_CHECK(result);
 
     if (use_debug_utils)
     {
@@ -7393,7 +7441,7 @@ void Device::CreateInstance(const DeviceConfig& config)
         debug_utils.cmd_end_label = reinterpret_cast<PFN_vkCmdEndDebugUtilsLabelEXT>(vkGetInstanceProcAddr(vk_instance, "vkCmdEndDebugUtilsLabelEXT"));
         debug_utils.cmd_insert_label = reinterpret_cast<PFN_vkCmdInsertDebugUtilsLabelEXT>(vkGetInstanceProcAddr(vk_instance, "vkCmdInsertDebugUtilsLabelEXT"));
 
-        VK_CHECK(debug_utils.create_messenger(vk_instance, &messenger_info, nullptr, &vk_debug_utils_messenger));
+        GFX_CHECK(debug_utils.create_messenger(vk_instance, &messenger_info, nullptr, &vk_debug_utils_messenger));
     }
 }
 
@@ -7548,7 +7596,7 @@ void Device::CreateLogicalDevice(const DeviceConfig& config)
     const VkResult result = vkCreateDevice(vk_physical_device, &create_info, nullptr, &vk_device);
     if (result == VK_ERROR_FEATURE_NOT_PRESENT)
         GFX_LOG_FATAL("%s doesn't support a requested DeviceConfig::extensions", device_properties.deviceName);
-    VK_CHECK(result);
+    GFX_CHECK(result);
 
     if (features & Feature::MeshShader)
     {
@@ -7608,7 +7656,7 @@ void Device::CreateFrameData()
         
         if (timestamps_supported)
         {
-            VK_CHECK(vkCreateQueryPool(vk_device, &create_info, nullptr, &frame.query_pool));
+            GFX_CHECK(vkCreateQueryPool(vk_device, &create_info, nullptr, &frame.query_pool));
             vkResetQueryPool(vk_device, frame.query_pool, 0, GFX_MAX_QUERY_TIMESTAMPS);
         }
     }
@@ -7629,7 +7677,7 @@ void Device::CreateAllocator()
         .instance = vk_instance,
         .vulkanApiVersion = GFX_API_VERSION,
     };
-    VK_CHECK(vmaCreateAllocator(&allocator_info, &vma_allocator));
+    GFX_CHECK(vmaCreateAllocator(&allocator_info, &vma_allocator));
 #else
     gpu_allocator.Initialize(*this);
 #endif
@@ -7727,7 +7775,7 @@ void Device::CreateSamplers(const DeviceConfig& config)
         };
 
         const Handle<Sampler> handle = sampler_pool.Alloc();
-        VK_CHECK(vkCreateSampler(vk_device, &sampler_info, nullptr, &sampler_pool.Get(handle).vk_sampler));
+        GFX_CHECK(vkCreateSampler(vk_device, &sampler_info, nullptr, &sampler_pool.Get(handle).vk_sampler));
         samplers.push_back(handle);
     }
 }
@@ -7848,8 +7896,8 @@ CommandBuffer Device::RecordUploadCommands(u64 timeline_value)
             const TextureStateInfo final_info = GetTextureStateInfo(copy.final_state);
             barrier.srcStageMask = static_cast<VkPipelineStageFlags2>(transfer.stages);
             barrier.srcAccessMask = static_cast<VkAccessFlags2>(transfer.access);
-            barrier.dstStageMask = static_cast<VkPipelineStageFlags2>(final_info.stages);
-            barrier.dstAccessMask = static_cast<VkAccessFlags2>(final_info.access);
+            barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
             barrier.oldLayout = transfer.layout;
             barrier.newLayout = final_info.layout;
             upload_image_barriers.push_back(barrier);
@@ -7920,7 +7968,7 @@ bool Device::RecreateSwapchainIfNeeded()
         return false;
 
     VkSurfaceCapabilitiesKHR capabilities;
-    VK_CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vk_physical_device, vk_surface, &capabilities));
+    GFX_CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vk_physical_device, vk_surface, &capabilities));
     VkExtent2D extent = capabilities.currentExtent;
 #if defined(GFX_WINDOW_GLFW)
     if (extent.width == UINT32_MAX)
@@ -7928,8 +7976,8 @@ bool Device::RecreateSwapchainIfNeeded()
         int width = 0;
         int height = 0;
         glfwGetFramebufferSize(static_cast<GLFWwindow*>(window), &width, &height);
-        extent.width = static_cast<u32>(width);
-        extent.height = static_cast<u32>(height);
+        extent.width = width > 0 ? std::clamp(static_cast<u32>(width), capabilities.minImageExtent.width, capabilities.maxImageExtent.width) : 0;
+        extent.height = height > 0 ? std::clamp(static_cast<u32>(height), capabilities.minImageExtent.height, capabilities.maxImageExtent.height) : 0;
     }
 #endif
     if (extent.width == 0 || extent.height == 0)
@@ -7942,15 +7990,15 @@ bool Device::RecreateSwapchainIfNeeded()
     const VkSwapchainKHR old_swapchain = swapchain.vk_swapchain;
     if (old_swapchain)
     {
-        VK_CHECK(vkQueueWaitIdle(graphics_queue.vk_queue));
+        GFX_CHECK(vkQueueWaitIdle(graphics_queue.vk_queue));
         swapchain.vk_swapchain = nullptr;
         swapchain.Destroy(*this);
     }
 
     u32 num_formats = 0;
-    VK_CHECK(vkGetPhysicalDeviceSurfaceFormatsKHR(vk_physical_device, vk_surface, &num_formats, nullptr));
+    GFX_CHECK(vkGetPhysicalDeviceSurfaceFormatsKHR(vk_physical_device, vk_surface, &num_formats, nullptr));
     std::vector<VkSurfaceFormatKHR> surface_formats(num_formats);
-    VK_CHECK(vkGetPhysicalDeviceSurfaceFormatsKHR(vk_physical_device, vk_surface, &num_formats, surface_formats.data()));
+    GFX_CHECK(vkGetPhysicalDeviceSurfaceFormatsKHR(vk_physical_device, vk_surface, &num_formats, surface_formats.data()));
 
     const VkFormat requested_format = static_cast<VkFormat>(swapchain_config.format);
     VkSurfaceFormatKHR surface_format = surface_formats[0];
@@ -7963,9 +8011,9 @@ bool Device::RecreateSwapchainIfNeeded()
         GFX_LOG_WARNING("Swapchain format %s not supported, using %s", string_VkFormat(requested_format), string_VkFormat(surface_format.format));
 
     u32 num_present_modes = 0;
-    VK_CHECK(vkGetPhysicalDeviceSurfacePresentModesKHR(vk_physical_device, vk_surface, &num_present_modes, nullptr));
+    GFX_CHECK(vkGetPhysicalDeviceSurfacePresentModesKHR(vk_physical_device, vk_surface, &num_present_modes, nullptr));
     std::vector<VkPresentModeKHR> present_modes(num_present_modes);
-    VK_CHECK(vkGetPhysicalDeviceSurfacePresentModesKHR(vk_physical_device, vk_surface, &num_present_modes, present_modes.data()));
+    GFX_CHECK(vkGetPhysicalDeviceSurfacePresentModesKHR(vk_physical_device, vk_surface, &num_present_modes, present_modes.data()));
 
     const VkPresentModeKHR requested_present_mode = static_cast<VkPresentModeKHR>(swapchain_config.present_mode);
     VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR;
@@ -7996,15 +8044,15 @@ bool Device::RecreateSwapchainIfNeeded()
 
     swapchain = Swapchain(extent, surface_format.format, present_mode);
 
-    VK_CHECK(vkCreateSwapchainKHR(vk_device, &swapchain_info, nullptr, &swapchain.vk_swapchain));
+    GFX_CHECK(vkCreateSwapchainKHR(vk_device, &swapchain_info, nullptr, &swapchain.vk_swapchain));
     if (old_swapchain)
         vkDestroySwapchainKHR(vk_device, old_swapchain, nullptr);
 
-    VK_CHECK(vkGetSwapchainImagesKHR(vk_device, swapchain.vk_swapchain, &swapchain.num_swapchain_textures, nullptr));
+    GFX_CHECK(vkGetSwapchainImagesKHR(vk_device, swapchain.vk_swapchain, &swapchain.num_swapchain_textures, nullptr));
     GFX_ASSERT(swapchain.num_swapchain_textures <= GFX_MAX_SWAPCHAIN_IMAGES);
 
     std::array<VkImage, GFX_MAX_SWAPCHAIN_IMAGES> images = {};
-    VK_CHECK(vkGetSwapchainImagesKHR(vk_device, swapchain.vk_swapchain, &swapchain.num_swapchain_textures, images.data()));
+    GFX_CHECK(vkGetSwapchainImagesKHR(vk_device, swapchain.vk_swapchain, &swapchain.num_swapchain_textures, images.data()));
 
     for (u32 i = 0; i < swapchain.num_swapchain_textures; ++i)
     {
@@ -8089,6 +8137,7 @@ void Device::SetEnabledFeatures(const DeviceConfig& config, Feature optional_fea
     enabled_features.core12.descriptorBindingStorageImageUpdateAfterBind = VK_TRUE;
     enabled_features.core12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
     enabled_features.core12.shaderStorageImageArrayNonUniformIndexing = VK_TRUE;
+    enabled_features.core12.uniformBufferStandardLayout = VK_TRUE;
     enabled_features.core13.synchronization2 = VK_TRUE;
     enabled_features.core13.dynamicRendering = VK_TRUE;
     enabled_features.core13.shaderDemoteToHelperInvocation = VK_TRUE;
@@ -8318,7 +8367,7 @@ VkImageView Device::CreateImageView(const Texture& texture, TextureAspect aspect
     };
 
     VkImageView image_view = nullptr;
-    VK_CHECK(vkCreateImageView(vk_device, &image_info, nullptr, &image_view));
+    GFX_CHECK(vkCreateImageView(vk_device, &image_info, nullptr, &image_view));
 
     return image_view;
 }
@@ -8333,7 +8382,7 @@ VkSemaphore Device::CreateBinarySemaphore()
     };
 
     VkSemaphore semaphore = nullptr;
-    VK_CHECK(vkCreateSemaphore(vk_device, &semaphore_info, nullptr, &semaphore));
+    GFX_CHECK(vkCreateSemaphore(vk_device, &semaphore_info, nullptr, &semaphore));
 
     return semaphore;
 }
@@ -8356,7 +8405,7 @@ VkSemaphore Device::CreateTimelineSemaphore()
     };
     
     VkSemaphore semaphore = nullptr;
-    VK_CHECK(vkCreateSemaphore(vk_device, &create_info, nullptr, &semaphore));
+    GFX_CHECK(vkCreateSemaphore(vk_device, &create_info, nullptr, &semaphore));
     return semaphore;
 }
 
