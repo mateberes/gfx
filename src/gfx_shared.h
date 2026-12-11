@@ -3,10 +3,6 @@
 
 #ifdef __cplusplus
 
-#if defined(_MSC_VER) && !defined(__clang__) && (!defined(_MSVC_TRADITIONAL) || _MSVC_TRADITIONAL)
-#error "gfx_shared.h needs /Zc:preprocessor"
-#endif
-
 #include "gfx.h"
 #include <cstdio>
 
@@ -432,7 +428,8 @@ inline void ValidatePushLayout(const CommandBuffer& cmd, const LayoutType& type)
 {
     GFX_ASSERT(IsAlive(cmd.current_pipeline) && "no bound pipeline");
     Pipeline& pipeline = Get(cmd.current_pipeline);
-    if (pipeline.validated_push_layout == &type)
+    std::atomic_ref<const void*> validated_layout(pipeline.validated_push_layout);
+    if (validated_layout.load(std::memory_order_relaxed) == &type)
         return;
 
     for (const SpvReflectShaderModule& module : pipeline.reflections)
@@ -443,7 +440,7 @@ inline void ValidatePushLayout(const CommandBuffer& cmd, const LayoutType& type)
         const bool valid = ValidateLayoutBlock(module.push_constant_blocks[0], type, "push constants");
         GFX_ASSERT(valid && "Push constant layout is different between shader and C++");
     }
-    pipeline.validated_push_layout = &type;
+    validated_layout.store(&type, std::memory_order_relaxed);
 }
 
 template <typename T>
@@ -454,7 +451,8 @@ void ValidateGlobalLayout(CommandBuffer& cmd)
         return;
 
     Pipeline& pipeline = Get(cmd.current_pipeline);
-    if (pipeline.validated_global_layout == &type)
+    std::atomic_ref<const void*> validated_layout(pipeline.validated_global_layout);
+    if (validated_layout.load(std::memory_order_relaxed) == &type)
         return;
 
     for (const SpvReflectShaderModule& module : pipeline.reflections)
@@ -469,11 +467,57 @@ void ValidateGlobalLayout(CommandBuffer& cmd)
             GFX_ASSERT(valid && "Global constant layout is different between shader and C++");
         }
     }
-    pipeline.validated_global_layout = &type;
+    validated_layout.store(&type, std::memory_order_relaxed);
 }
 #endif
 }  // namespace gfx
 
+#if defined(_MSVC_TRADITIONAL) && _MSVC_TRADITIONAL
+#define GFX_EXPAND(X) X
+#define GFX_FOR_EACH_1(M, T, NAME) M(T, NAME)
+#define GFX_FOR_EACH_2(M, T, NAME, ...) M(T, NAME) GFX_EXPAND(GFX_FOR_EACH_1(M, T, __VA_ARGS__))
+#define GFX_FOR_EACH_3(M, T, NAME, ...) M(T, NAME) GFX_EXPAND(GFX_FOR_EACH_2(M, T, __VA_ARGS__))
+#define GFX_FOR_EACH_4(M, T, NAME, ...) M(T, NAME) GFX_EXPAND(GFX_FOR_EACH_3(M, T, __VA_ARGS__))
+#define GFX_FOR_EACH_5(M, T, NAME, ...) M(T, NAME) GFX_EXPAND(GFX_FOR_EACH_4(M, T, __VA_ARGS__))
+#define GFX_FOR_EACH_6(M, T, NAME, ...) M(T, NAME) GFX_EXPAND(GFX_FOR_EACH_5(M, T, __VA_ARGS__))
+#define GFX_FOR_EACH_7(M, T, NAME, ...) M(T, NAME) GFX_EXPAND(GFX_FOR_EACH_6(M, T, __VA_ARGS__))
+#define GFX_FOR_EACH_8(M, T, NAME, ...) M(T, NAME) GFX_EXPAND(GFX_FOR_EACH_7(M, T, __VA_ARGS__))
+#define GFX_FOR_EACH_9(M, T, NAME, ...) M(T, NAME) GFX_EXPAND(GFX_FOR_EACH_8(M, T, __VA_ARGS__))
+#define GFX_FOR_EACH_10(M, T, NAME, ...) M(T, NAME) GFX_EXPAND(GFX_FOR_EACH_9(M, T, __VA_ARGS__))
+#define GFX_FOR_EACH_11(M, T, NAME, ...) M(T, NAME) GFX_EXPAND(GFX_FOR_EACH_10(M, T, __VA_ARGS__))
+#define GFX_FOR_EACH_12(M, T, NAME, ...) M(T, NAME) GFX_EXPAND(GFX_FOR_EACH_11(M, T, __VA_ARGS__))
+#define GFX_FOR_EACH_13(M, T, NAME, ...) M(T, NAME) GFX_EXPAND(GFX_FOR_EACH_12(M, T, __VA_ARGS__))
+#define GFX_FOR_EACH_14(M, T, NAME, ...) M(T, NAME) GFX_EXPAND(GFX_FOR_EACH_13(M, T, __VA_ARGS__))
+#define GFX_FOR_EACH_15(M, T, NAME, ...) M(T, NAME) GFX_EXPAND(GFX_FOR_EACH_14(M, T, __VA_ARGS__))
+#define GFX_FOR_EACH_16(M, T, NAME, ...) M(T, NAME) GFX_EXPAND(GFX_FOR_EACH_15(M, T, __VA_ARGS__))
+#define GFX_FOR_EACH_17(M, T, NAME, ...) M(T, NAME) GFX_EXPAND(GFX_FOR_EACH_16(M, T, __VA_ARGS__))
+#define GFX_FOR_EACH_18(M, T, NAME, ...) M(T, NAME) GFX_EXPAND(GFX_FOR_EACH_17(M, T, __VA_ARGS__))
+#define GFX_FOR_EACH_19(M, T, NAME, ...) M(T, NAME) GFX_EXPAND(GFX_FOR_EACH_18(M, T, __VA_ARGS__))
+#define GFX_FOR_EACH_20(M, T, NAME, ...) M(T, NAME) GFX_EXPAND(GFX_FOR_EACH_19(M, T, __VA_ARGS__))
+#define GFX_FOR_EACH_21(M, T, NAME, ...) M(T, NAME) GFX_EXPAND(GFX_FOR_EACH_20(M, T, __VA_ARGS__))
+#define GFX_FOR_EACH_22(M, T, NAME, ...) M(T, NAME) GFX_EXPAND(GFX_FOR_EACH_21(M, T, __VA_ARGS__))
+#define GFX_FOR_EACH_23(M, T, NAME, ...) M(T, NAME) GFX_EXPAND(GFX_FOR_EACH_22(M, T, __VA_ARGS__))
+#define GFX_FOR_EACH_24(M, T, NAME, ...) M(T, NAME) GFX_EXPAND(GFX_FOR_EACH_23(M, T, __VA_ARGS__))
+#define GFX_FOR_EACH_25(M, T, NAME, ...) M(T, NAME) GFX_EXPAND(GFX_FOR_EACH_24(M, T, __VA_ARGS__))
+#define GFX_FOR_EACH_26(M, T, NAME, ...) M(T, NAME) GFX_EXPAND(GFX_FOR_EACH_25(M, T, __VA_ARGS__))
+#define GFX_FOR_EACH_27(M, T, NAME, ...) M(T, NAME) GFX_EXPAND(GFX_FOR_EACH_26(M, T, __VA_ARGS__))
+#define GFX_FOR_EACH_28(M, T, NAME, ...) M(T, NAME) GFX_EXPAND(GFX_FOR_EACH_27(M, T, __VA_ARGS__))
+#define GFX_FOR_EACH_29(M, T, NAME, ...) M(T, NAME) GFX_EXPAND(GFX_FOR_EACH_28(M, T, __VA_ARGS__))
+#define GFX_FOR_EACH_30(M, T, NAME, ...) M(T, NAME) GFX_EXPAND(GFX_FOR_EACH_29(M, T, __VA_ARGS__))
+#define GFX_FOR_EACH_31(M, T, NAME, ...) M(T, NAME) GFX_EXPAND(GFX_FOR_EACH_30(M, T, __VA_ARGS__))
+#define GFX_FOR_EACH_32(M, T, NAME, ...) M(T, NAME) GFX_EXPAND(GFX_FOR_EACH_31(M, T, __VA_ARGS__))
+#define GFX_FOR_EACH_PICK(_1, _2, _3, _4, _5, _6, _7, _8, _9, _10, _11, _12, _13, _14, _15, _16,                               \
+    _17, _18, _19, _20, _21, _22, _23, _24, _25, _26, _27, _28, _29, _30, _31, _32,                                            \
+    NAME, ...) NAME
+#define GFX_FOR_EACH(M, T, ...)                                                                                                \
+    GFX_EXPAND(GFX_FOR_EACH_PICK(__VA_ARGS__,                                                                                  \
+        GFX_FOR_EACH_32, GFX_FOR_EACH_31, GFX_FOR_EACH_30, GFX_FOR_EACH_29, GFX_FOR_EACH_28, GFX_FOR_EACH_27,                  \
+        GFX_FOR_EACH_26, GFX_FOR_EACH_25, GFX_FOR_EACH_24, GFX_FOR_EACH_23, GFX_FOR_EACH_22, GFX_FOR_EACH_21,                  \
+        GFX_FOR_EACH_20, GFX_FOR_EACH_19, GFX_FOR_EACH_18, GFX_FOR_EACH_17, GFX_FOR_EACH_16, GFX_FOR_EACH_15,                  \
+        GFX_FOR_EACH_14, GFX_FOR_EACH_13, GFX_FOR_EACH_12, GFX_FOR_EACH_11, GFX_FOR_EACH_10, GFX_FOR_EACH_9,                   \
+        GFX_FOR_EACH_8, GFX_FOR_EACH_7, GFX_FOR_EACH_6, GFX_FOR_EACH_5, GFX_FOR_EACH_4, GFX_FOR_EACH_3,                        \
+        GFX_FOR_EACH_2, GFX_FOR_EACH_1)(M, T, __VA_ARGS__))
+#else
 #define GFX_PARENS ()
 #define GFX_EXPAND(...) GFX_EXPAND_3(GFX_EXPAND_3(GFX_EXPAND_3(GFX_EXPAND_3(__VA_ARGS__))))
 #define GFX_EXPAND_3(...) GFX_EXPAND_2(GFX_EXPAND_2(GFX_EXPAND_2(GFX_EXPAND_2(__VA_ARGS__))))
@@ -482,6 +526,7 @@ void ValidateGlobalLayout(CommandBuffer& cmd)
 #define GFX_FOR_EACH(M, T, ...) __VA_OPT__(GFX_EXPAND(GFX_FOR_EACH_STEP(M, T, __VA_ARGS__)))
 #define GFX_FOR_EACH_STEP(M, T, NAME, ...) M(T, NAME) __VA_OPT__(GFX_FOR_EACH_AGAIN GFX_PARENS(M, T, __VA_ARGS__))
 #define GFX_FOR_EACH_AGAIN() GFX_FOR_EACH_STEP
+#endif
 
 #define GFX_MEMBERS(...) __VA_ARGS__
 

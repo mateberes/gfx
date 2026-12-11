@@ -6,13 +6,13 @@
 // #define GFX_IMPLEMENTATION       // add this to exactly one .cpp file
 // #define GFX_WINDOW_WIN32         // enable win32 window
 // #define GFX_WINDOW_GLFW          // enable glfw window
-// #define GFX_USE_GLM              // enable glm, glm, glm should be in the include path (default: off)
+// #define GFX_USE_GLM 1            // enable glm, glm should be in the include path (default: off)
 // #define GFX_USE_VMA 1            // enable VMA as a default allocator, vma should be in the include path (default: off)
 // #define GFX_HANDLE_64 1          // enable 64 bit handles (default: off)
 // #define GFX_DEBUG 1              // enable debug logging, push constant layout and render target format checks (default: on unless NDEBUG)
 // #define GFX_USE_SPIRV_REFLECT 1  // enable shader reflection, Dispatch() local size, shader stage checks, GFX_LAYOUT validation (recommended, default: off)
 // #define GFX_ENABLE_VALIDATION 1  // enable vulkan validation layers, debug names and labels (default: GFX_DEBUG)
-// #define GFX_LOG_FN gfx::GFX_Log  // enable default logging (default: off, fatal errors always print)
+// #define GFX_LOG_FN gfx::GFX_Log  // log function (default: only warnings and errors)
 
 #ifndef GFX_DEBUG
 #ifdef NDEBUG
@@ -20,6 +20,9 @@
 #else
 #define GFX_DEBUG 1
 #endif
+#endif
+#ifndef GFX_USE_GLM
+#define GFX_USE_GLM 0
 #endif
 #ifndef GFX_USE_VMA
 #define GFX_USE_VMA 0
@@ -64,10 +67,13 @@
 #define GFX_MAX_COLOR_TARGETS 5
 #endif
 #ifndef GFX_MAX_COMMAND_SLOTS
-#define GFX_MAX_COMMAND_SLOTS 4
+#define GFX_MAX_COMMAND_SLOTS 32
 #endif
 #ifndef GFX_MAX_UPLOAD_COMMAND_SLOTS
 #define GFX_MAX_UPLOAD_COMMAND_SLOTS 64
+#endif
+#ifndef GFX_INITIAL_TRACKED_TEXTURES
+#define GFX_INITIAL_TRACKED_TEXTURES 64
 #endif
 #ifndef GFX_API_VERSION
 #define GFX_API_VERSION VK_API_VERSION_1_3
@@ -75,6 +81,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cassert>
 #include <cstddef>
@@ -82,6 +89,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <memory>
+#include <thread>
 #include <vector>
 #include <vulkan/vulkan.h>
 #include <vulkan/utility/vk_struct_helper.hpp>
@@ -94,7 +102,7 @@
 #include <vma/vk_mem_alloc.h>
 #endif
 
-#ifdef GFX_USE_GLM
+#if GFX_USE_GLM
 #include <glm/glm.hpp>
 #endif
 
@@ -124,6 +132,7 @@
         if (!(x))                                                           \
             GFX_LOG_FATAL("assert: %s (%s:%d)", #x, __FILE__, __LINE__);    \
     } while (0)
+#define GFX_ASSERT_MAIN_THREAD() GFX_ASSERT(std::this_thread::get_id() == main_thread_id && "main thread only")
 
 #if defined(__clang__)
 #define GFX_LIFETIMEBOUND [[clang::lifetimebound]]
@@ -185,8 +194,8 @@ void GFX_Log(LogLevel log_level, const char* format = "", ...);
 #else
 #define GFX_LOG(...) GFX_LOG_UNUSED(__VA_ARGS__)
 #define GFX_LOG_DEBUG(...) GFX_LOG_UNUSED(__VA_ARGS__)
-#define GFX_LOG_WARNING(...) GFX_LOG_UNUSED(__VA_ARGS__)
-#define GFX_LOG_ERROR(...) GFX_LOG_UNUSED(__VA_ARGS__)
+#define GFX_LOG_WARNING(...) gfx::GFX_Log(gfx::LogLevel::Warning, __VA_ARGS__)
+#define GFX_LOG_ERROR(...) gfx::GFX_Log(gfx::LogLevel::Error, __VA_ARGS__)
 #define GFX_LOG_FATAL(...) gfx::GFX_Log(gfx::LogLevel::Fatal, __VA_ARGS__)
 #endif
 
@@ -321,7 +330,7 @@ struct StaticString
     const char* value = nullptr;
 };
 
-#ifdef GFX_USE_GLM
+#if GFX_USE_GLM
 using Vec2u = glm::uvec2;
 using Vec3 = glm::vec3;
 using Vec3i = glm::ivec3;
@@ -630,7 +639,6 @@ struct Pool
         const SizeType index = handle.index;
 
         --size;
-        entries[index] = ItemType{};
 
         Slot& slot = slots[index];
         slot.next_free_index = INDEX_RETIRED;
@@ -642,6 +650,7 @@ struct Pool
     {
         GFX_ASSERT(index < slots.size() && slots[index].next_free_index == INDEX_RETIRED);
 
+        entries[index] = ItemType{};
         Slot& slot = slots[index];
         if (slot.generation == MAX_GENERATION)
         {
@@ -722,6 +731,11 @@ struct Pool
     GFX_FORCEINLINE SizeType Slots() const
     {
         return static_cast<SizeType>(slots.size());
+    }
+
+    GFX_FORCEINLINE SizeType Capacity() const
+    {
+        return capacity;
     }
 
     template <bool IsConst>
@@ -807,7 +821,6 @@ constexpr static int MAX_MIP_LEVELS = 16;
 constexpr static u64 MAX_INLINE_BUFFER_UPDATE = 4096;
 constexpr static u32 MAX_PUSH_CONSTANTS_SIZE = 128;
 constexpr static u64 ACCELERATION_STRUCTURE_INPUT_ALIGNMENT = 16;
-constexpr static u64 ACCELERATION_STRUCTURE_SCRATCH_SIZE = 64ull << 20;
 constexpr static u32 MAX_ACCELERATION_STRUCTURE_BATCH = 64;
 constexpr static u32 MAX_RAY_MISS_SHADERS = 16;
 constexpr static u32 MAX_HIT_GROUPS = 64;
@@ -1302,15 +1315,22 @@ enum class PipelineStage : u64
     Task = VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT,
     Mesh = VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT,
     PreRasterization = VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT,
+    EarlyDepthStencil = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
+    LateDepthStencil = VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
     DepthStencil = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
     Fragment = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
     ColorOutput = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
     Compute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+    Copy = VK_PIPELINE_STAGE_2_COPY_BIT,
+    Blit = VK_PIPELINE_STAGE_2_BLIT_BIT,
+    Resolve = VK_PIPELINE_STAGE_2_RESOLVE_BIT,
+    Clear = VK_PIPELINE_STAGE_2_CLEAR_BIT,
     Transfer = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
     Host = VK_PIPELINE_STAGE_2_HOST_BIT,
     AccelerationStructureBuild = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
     RayTracing = VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
     AllShaders = PreRasterization | Fragment | Compute,
+    AllGraphics = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
     AllCommands = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
 };
 GFX_ENUM_FLAGS(PipelineStage);
@@ -1320,6 +1340,10 @@ enum class StageAccess : u64
     None = VK_ACCESS_2_NONE,
     IndirectRead = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
     IndexRead = VK_ACCESS_2_INDEX_READ_BIT,
+    UniformRead = VK_ACCESS_2_UNIFORM_READ_BIT,
+    ShaderSampledRead = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+    ShaderStorageRead = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+    ShaderStorageWrite = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
     ShaderRead = VK_ACCESS_2_SHADER_READ_BIT,
     ShaderWrite = VK_ACCESS_2_SHADER_WRITE_BIT,
     ColorRead = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT,
@@ -1333,7 +1357,9 @@ enum class StageAccess : u64
     AccelerationStructureRead = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR,
     AccelerationStructureWrite = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
     ShaderBindingTableRead = VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR,
-    AllWrites = ShaderWrite | ColorWrite | DepthStencilWrite | TransferWrite | HostWrite | AccelerationStructureWrite,
+    MemoryRead = VK_ACCESS_2_MEMORY_READ_BIT,
+    MemoryWrite = VK_ACCESS_2_MEMORY_WRITE_BIT,
+    AllWrites = ShaderWrite | ShaderStorageWrite | ColorWrite | DepthStencilWrite | TransferWrite | HostWrite | AccelerationStructureWrite | MemoryWrite,
 };
 GFX_ENUM_FLAGS(StageAccess);
 
@@ -1537,12 +1563,9 @@ struct Swapchain
     Vec3u extent = {};
     TextureFormat format = TextureFormat::None;
     PresentMode present_mode = PresentMode::Fifo;
-
-    std::array<Handle<Texture>, GFX_MAX_SWAPCHAIN_IMAGES> swapchain_textures = {};
-    u32 num_swapchain_textures = 0;
-
+    std::vector<Handle<Texture>> swapchain_textures;
+    std::vector<VkSemaphore> render_finished_semaphores;
     Handle<Texture> swapchain_depth_texture;
-    std::array<VkSemaphore, GFX_MAX_SWAPCHAIN_IMAGES> render_finished_semaphores = {};
     u32 image_index = 0;
     bool needs_recreation = false;
     bool acquired = false;
@@ -1634,9 +1657,9 @@ struct OffsetAllocator
     std::array<u8, NUM_TOP_BINS> leaf_bin_masks = {};
     std::array<NodeIndex, NUM_LEAF_BINS> bin_head_indices = {};
     std::vector<Node> nodes;
-    std::vector<NodeIndex> free_node_indices;
     u32 num_nodes = 0;
     u32 num_free_nodes = 0;
+    NodeIndex free_node_head = NODE_UNUSED;
 };
 
 struct MemoryStats
@@ -1713,7 +1736,7 @@ struct Buffer
     Buffer() = default;
     GFX_NON_COPYABLE(Buffer);
 
-    bool PrepareBarrier(PipelineStage new_stages, StageAccess new_access, VkBufferMemoryBarrier2& barrier);
+    bool PrepareBarrier(PipelineStage& current_stages, StageAccess& current_access, PipelineStage new_stages, StageAccess new_access, VkBufferMemoryBarrier2& barrier) const;
 
     GFX_FORCEINLINE VkDeviceAddress GetBufferAddress() const { return vk_device_address; }
 
@@ -1724,8 +1747,8 @@ struct Buffer
     MemoryType memory_type = MemoryType::CPU_GPU;
     BufferUsage buffer_usage = BufferUsage::None;
     void* mapped_memory = nullptr;
-    PipelineStage stages = PipelineStage::None;
-    StageAccess access = StageAccess::None;
+    u64 last_used_batch = 0;
+    u64 last_modified_batch = 0;
 };
 
 struct Sampler
@@ -1741,7 +1764,7 @@ struct Texture
     Texture() = default;
     GFX_NON_COPYABLE(Texture);
 
-    bool PrepareBarrier(TextureState new_state, VkImageMemoryBarrier2& barrier, PipelineStage new_stages = PipelineStage::None, StageAccess new_access = StageAccess::None);
+    bool PrepareBarrier(TextureState& current_state, PipelineStage& current_stages, StageAccess& current_access, TextureState new_state, PipelineStage new_stages, StageAccess new_access, VkImageMemoryBarrier2& barrier) const;
 
     GFX_FORCEINLINE bool IsDepthTexture() const { return IsDepthFormat(texture_format); }
     GFX_FORCEINLINE bool IsStencilTexture() const { return IsStencilFormat(texture_format); }
@@ -1757,8 +1780,9 @@ struct Texture
     VkImageUsageFlags vk_texture_usage_flags = 0;
     TextureUsage texture_usage = TextureUsage::None;
     TextureState state = TextureState::Undefined;
-    PipelineStage stages = PipelineStage::None;
-    StageAccess access = StageAccess::None;
+    Handle<Sampler> sampler;
+    Handle<Texture> parent;
+    
     u32 owner_queue_family = 0;
     u32 num_mipmaps = 0;
     u32 num_layers = 0;
@@ -1766,8 +1790,8 @@ struct Texture
     u32 base_mip_level = 0;
     u32 base_array_layer = 0;
     u32 num_views = 0;
-    Handle<Sampler> sampler;
-    Handle<Texture> parent;
+    u64 last_used_batch = 0;
+    u64 last_modified_batch = 0;
 };
 
 struct ShaderDesc
@@ -2286,7 +2310,6 @@ struct AccelerationStructure
     u32 max_instances = 0;
     u64 build_scratch_size = 0;
     u64 update_scratch_size = 0;
-    bool built = false;
 };
 
 struct TextureRegion
@@ -2370,6 +2393,38 @@ struct PendingBarriers
     u32 num_buffer_barriers = 0;
 };
 
+struct TrackedTexture
+{
+    Handle<Texture> handle;
+    TextureState initial_state = TextureState::Undefined;
+    TextureState state = TextureState::Undefined;
+    PipelineStage stages = PipelineStage::None;
+    StageAccess access = StageAccess::None;
+    bool initial_discard = false;
+    bool modified = false;
+};
+
+struct TrackedBuffer
+{
+    Handle<Buffer> handle;
+    PipelineStage stages = PipelineStage::None;
+    StageAccess access = StageAccess::None;
+    bool modified = false;
+};
+
+struct CommandSlot
+{
+    VkCommandPool vk_command_pool = nullptr;
+    VkCommandBuffer vk_cmd_buffer = nullptr;
+    VkCommandBuffer vk_cmd_barrier_buffer = nullptr;
+    PendingBarriers pending_barriers;
+    std::vector<TrackedTexture> tracked_textures;
+    std::vector<TrackedBuffer> tracked_buffers;
+    std::vector<u16> texture_lookup;
+    std::vector<u16> buffer_lookup;
+    std::atomic<u64> timeline_value = 0;
+};
+
 enum class QueueType : u8
 {
     Graphics = 0,
@@ -2398,7 +2453,6 @@ class CommandBuffer
 {
   public:
     CommandBuffer() = default;
-    explicit CommandBuffer(Device& device) : device(&device) {}
 
     void PushConstants(const void* data, u32 size) const;
 
@@ -2464,8 +2518,8 @@ class CommandBuffer
     void DispatchGroups(u32 x, u32 y, u32 z) const;
     void DispatchIndirect(Handle<Buffer> buffer, u64 offset = 0) const;
 
-    void BuildAccelerationStructures(Span<const Handle<AccelerationStructure>> handles) const;
-    void BuildAccelerationStructure(Handle<AccelerationStructure> handle, Handle<Buffer> instances, u64 instances_offset, u32 num_instances, bool update = false) const;
+    void BuildAccelerationStructures(Span<const Handle<AccelerationStructure>> handles, Handle<Buffer> scratch_buffer) const;
+    void BuildAccelerationStructure(Handle<AccelerationStructure> handle, Handle<Buffer> instances, u64 instances_offset, u32 num_instances, Handle<Buffer> scratch_buffer, bool update = false) const;
     void TraceRays(u32 width, u32 height, u32 depth = 1) const;
 
     void BeginDebugLabel(const char* label, const Vec3& color);
@@ -2475,7 +2529,6 @@ class CommandBuffer
     Device* device = nullptr;
     VkCommandBuffer vk_cmd_buffer = nullptr;
     QueueType queue_type = QueueType::Graphics;
-    u32 cmd_slot_idx = 0;
     Handle<Pipeline> current_pipeline;
     RenderPassType current_render_pass_type = RenderPassType::None;
     bool timed_pass = false;
@@ -2489,9 +2542,10 @@ class CommandBuffer
 
   private:
     friend struct CommandQueue;
+    friend struct SubmitBuilder;
     friend struct Device;
 
-    void RequireTexture(Handle<Texture> texture, TextureState state, PipelineStage stages = PipelineStage::None, StageAccess access = StageAccess::None) const;
+    void RequireTexture(Handle<Texture> texture, TextureState state, PipelineStage stages = PipelineStage::None, StageAccess access = StageAccess::None, bool discard = false) const;
     void RequireBuffer(Handle<Buffer> buffer, PipelineStage stages, StageAccess access) const;
     void RequireAttachment(Handle<Texture> texture, TextureState state, bool discard, u32 width, u32 height, PipelineStage stages = PipelineStage::None, StageAccess access = StageAccess::None) const;
     void RequireInput(const PassResource& input, PipelineStage default_stages) const;
@@ -2501,8 +2555,9 @@ class CommandBuffer
     void BeginPassTiming(const char* name);
     void EndPassTiming();
 
-    void BuildAccelerationStructures(Span<const Handle<AccelerationStructure>> handles, bool update) const;
-    PendingBarriers* pending_barriers = nullptr;
+    void BuildAccelerationStructures(Span<const Handle<AccelerationStructure>> handles, Handle<Buffer> scratch_buffer, bool update) const;
+
+    CommandSlot* command_slot = nullptr;
     u32 frame_slot = 0;
     u32 timestamp_end_index = 0;
 };
@@ -2526,17 +2581,14 @@ struct CommandQueue
 
     CommandBuffer Acquire(Device& device);
     void End(const CommandBuffer& cmd, u64 timeline_value);
-    void Submit(const CommandBuffer& cmd, u64 timeline_value, Span<VkSemaphoreSubmitInfo> waits = {}, Span<VkSemaphoreSubmitInfo> signals = {}, VkCommandBuffer upload_cmd = nullptr);
+    void Submit(Device& device, Span<const CommandBuffer> cmds, u64 timeline_value, Span<VkSemaphoreSubmitInfo> waits = {}, Span<VkSemaphoreSubmitInfo> signals = {}, VkCommandBuffer upload_cmd = nullptr);
 
     VkSemaphore completion_semaphore = nullptr;
     u32 queue_family = 0;
-    u32 slot = 0;
-    u32 num_open_command_buffers = 0;
+    std::atomic<u32> next_slot = 0;
+    std::atomic<u32> num_open_command_buffers = 0;
     VkQueue vk_queue = nullptr;
-    VkCommandPool vk_command_pool = nullptr;
-    std::vector<VkCommandBuffer> vk_cmd_buffers;
-    std::vector<u64> slot_timeline_values;
-    std::vector<PendingBarriers> pending_barriers;
+    std::vector<CommandSlot> slots;
 };
 
 struct UploadCopy
@@ -2630,7 +2682,7 @@ struct TempAllocator
     u8* data = nullptr;
     u64 gpu_address = 0;
     u64 uniform_range = 0;
-    u64 head = 0;
+    std::atomic<u64> head = 0;
     u64 end = 0;
     u64 peak = 0;
 };
@@ -2643,6 +2695,7 @@ struct alignas(128) Device
     friend struct Buffer;
     friend struct Swapchain;
     friend struct CommandQueue;
+    friend struct SubmitBuilder;
     friend struct BindlessResourcePool;
     friend struct TempAllocator;
     friend struct UploadRing;
@@ -2679,8 +2732,10 @@ struct alignas(128) Device
     CommandBuffer AcquireCommandBuffer(QueueType queue_type = QueueType::Graphics);
 
     Frame NewFrame();
-    SyncPoint SubmitFrame(Frame& frame, Span<const SyncPoint> waits = {});
-    SyncPoint Submit(const CommandBuffer& cmd, Span<const SyncPoint> waits = {}, Span<VkSemaphoreSubmitInfo> extra_waits = {}, Span<VkSemaphoreSubmitInfo> extra_signals = {});
+    
+    SyncPoint Submit(const CommandBuffer& cmd, Span<const SyncPoint> waits = {});
+    SyncPoint Submit(Span<const CommandBuffer> cmds, Span<const SyncPoint> waits = {}, Span<VkSemaphoreSubmitInfo> extra_waits = {}, Span<VkSemaphoreSubmitInfo> extra_signals = {});
+    SyncPoint SubmitFrame(Frame& frame, Span<const CommandBuffer> cmds = {}, Span<const SyncPoint> waits = {});
 
     bool IsComplete(SyncPoint point) const;
     void WaitFor(SyncPoint point) const;
@@ -2776,6 +2831,7 @@ struct alignas(128) Device
         u64 timestamp_end = 0;
     };
 
+    // unsorted
     const std::vector<GpuTiming>& GetGpuTimings() const { return gpu_timings; }
 
   private:
@@ -2827,6 +2883,8 @@ struct alignas(128) Device
     GFX_FORCEINLINE VkSemaphore CreateTimelineSemaphore();
     GFX_FORCEINLINE VkAccelerationStructureGeometryKHR CreateAccelStructGeometry(const AccelerationStructureGeometry& input);
 
+    std::thread::id main_thread_id = std::this_thread::get_id();
+    
     u32 device_index = 0;
     VkInstance vk_instance = nullptr;
     VkPhysicalDevice vk_physical_device = nullptr;
@@ -2882,7 +2940,7 @@ struct alignas(128) Device
     {
         VkQueryPool query_pool = nullptr;
         VkSemaphore acquire_semaphore = nullptr;
-        u32 num_timestamps = 0;
+        std::atomic<u32> num_timestamps = 0;
         std::vector<const char*> pass_names;
         std::vector<u64> timestamps;
         u64 last_graphics_value = 0;
@@ -2892,6 +2950,7 @@ struct alignas(128) Device
 
     UploadRing upload_ring;
     std::vector<VkImageMemoryBarrier2> upload_image_barriers;
+    u64 batch_index = 0;
     u64 last_upload_value = 0;
 
     u32 frame_index = 0;
@@ -2900,10 +2959,9 @@ struct alignas(128) Device
     bool swapchain_valid = false;
     
     std::vector<GpuTiming> gpu_timings;
-    std::vector<FrameData> frame_data;
+    std::array<FrameData, GFX_MAX_FRAMES_IN_FLIGHT> frame_data;
 
     TempAllocator temp_allocator;
-    std::array<Handle<Buffer>, 2> accelstruct_scratch_buffers;
 
     Pool<Buffer> buffer_pool;
     Pool<Texture> texture_pool;
@@ -3146,6 +3204,8 @@ GpuAllocation GpuAllocator::AllocateBuffer(Device& device, VkBuffer buffer, Memo
     const u32 memory_type_index = FindMemoryType(device.memory_properties, requirements.memoryRequirements.memoryTypeBits, ToVkRequiredMemoryFlags(memory_type), ToVkPreferredMemoryFlags(memory_type));
     const bool dedicated = dedicated_requirements.prefersDedicatedAllocation || dedicated_requirements.requiresDedicatedAllocation;
     const GpuAllocation allocation = Allocate(device, requirements.memoryRequirements, dedicated, memory_type_index, false, dedicated_info);
+    if (!allocation.vk_memory)
+        return {};
 
     GFX_CHECK(vkBindBufferMemory(device.vk_device, buffer, allocation.vk_memory, allocation.offset));
     return allocation;
@@ -3181,6 +3241,8 @@ GpuAllocation GpuAllocator::AllocateTexture(Device& device, VkImage image, Memor
     const u32 memory_type_index = FindMemoryType(device.memory_properties, requirements.memoryRequirements.memoryTypeBits, ToVkRequiredMemoryFlags(memory_type), ToVkPreferredMemoryFlags(memory_type));
     const bool dedicated = dedicated_requirements.prefersDedicatedAllocation || dedicated_requirements.requiresDedicatedAllocation;
     const GpuAllocation allocation = Allocate(device, requirements.memoryRequirements, dedicated, memory_type_index, true, dedicated_info);
+    if (!allocation.vk_memory)
+        return {};
 
     GFX_CHECK(vkBindImageMemory(device.vk_device, image, allocation.vk_memory, allocation.offset));
     return allocation;
@@ -3251,13 +3313,15 @@ GpuAllocation GpuAllocator::Allocate(Device& device, const VkMemoryRequirements&
     const u32 heap = device.memory_properties.memoryTypes[memory_type_idx].heapIndex;
     const u64 block_size = block_sizes[heap];
 
-    ++num_allocations;
-    used_bytes += requirements.size;
-
     if (dedicated || requirements.size > block_size / 2)
     {
         const MemoryBlock memory = AllocateMemory(device, requirements.size, memory_type_idx, images, &dedicated_info);
+        if (!memory.vk_memory)
+            return {};
+
+        ++num_allocations;
         ++num_dedicated;
+        used_bytes += requirements.size;
         return
         {
             .vk_memory = memory.vk_memory,
@@ -3305,9 +3369,15 @@ GpuAllocation GpuAllocator::Allocate(Device& device, const VkMemoryRequirements&
         }
 
         block_idx = CreateBlock(device, new_block_size, memory_type_idx, image_block);
+        if (block_idx == INDEX_INVALID)
+            return {};
+
         range = blocks[block_idx].ranges.Allocate(size, alignment);
         GFX_ASSERT(range.IsValid());
     }
+
+    ++num_allocations;
+    used_bytes += requirements.size;
 
     const MemoryBlock& block = blocks[block_idx];
     return
@@ -3330,12 +3400,11 @@ MemoryBlock GpuAllocator::AllocateMemory(Device& device, u64 size, u32 memory_ty
         .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
         .deviceMask = 0,
     };
-    const void* next = images ? static_cast<const void*>(dedicated_info) : static_cast<const void*>(&flags_info);
-
+    
     const VkMemoryAllocateInfo allocate_info =
     {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .pNext = next,
+        .pNext = images ? static_cast<const void*>(dedicated_info) : static_cast<const void*>(&flags_info),
         .allocationSize = size,
         .memoryTypeIndex = memory_type,
     };
@@ -3356,14 +3425,25 @@ MemoryBlock GpuAllocator::AllocateMemory(Device& device, u64 size, u32 memory_ty
         }
         result = vkAllocateMemory(device.vk_device, &allocate_info, nullptr, &block.vk_memory);
     }
+
     if (result != VK_SUCCESS)
-        GFX_LOG_FATAL("Failed to allocate %llu bytes from memory type %u (heap %u): %s", size, memory_type, device.memory_properties.memoryTypes[memory_type].heapIndex, string_VkResult(result));
+    {
+        GFX_LOG_ERROR("Failed to allocate %llu bytes from memory type %u (heap %u): %s", size, memory_type, device.memory_properties.memoryTypes[memory_type].heapIndex, string_VkResult(result));
+        return {};
+    }
 
     const VkMemoryPropertyFlags property_flags = device.memory_properties.memoryTypes[memory_type].propertyFlags;
     if (property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
     {
         void* mapped = nullptr;
-        GFX_CHECK(vkMapMemory(device.vk_device, block.vk_memory, 0, VK_WHOLE_SIZE, 0, &mapped));
+        result = vkMapMemory(device.vk_device, block.vk_memory, 0, VK_WHOLE_SIZE, 0, &mapped);
+        if (result != VK_SUCCESS)
+        {
+            GFX_LOG_ERROR("vkMapMemory failed: %s", string_VkResult(result));
+            vkFreeMemory(device.vk_device, block.vk_memory, nullptr);
+            return {};
+        }
+
         block.mapped_memory = static_cast<u8*>(mapped);
     }
 
@@ -3383,6 +3463,9 @@ u32 GpuAllocator::CreateBlock(Device& device, u64 size, u32 memory_type, bool im
 
     MemoryBlock& block = blocks[index];
     block = AllocateMemory(device, size, memory_type, images, nullptr);
+    if (!block.vk_memory)
+        return INDEX_INVALID;
+
     block.ranges.Initialize(static_cast<u32>(size), MAX_BLOCK_ALLOCATIONS);
     GFX_LOG_DEBUG("GPU memory block %u: %llu MB, memory type %u", index, size >> 20, memory_type);
     return index;
@@ -3661,10 +3744,20 @@ void BindlessResourcePool::CreateNullResources(Device& device)
             .level = AccelerationLevel::Top,
         });
 
+        const Handle<Buffer> scratch_buffer = device.CreateBuffer(
+        {
+            .debug_name = "null acceleration structure scratch",
+            .buffer_size = null_acceleration_structure->build_scratch_size,
+            .buffer_usage = BufferUsage::Storage,
+            .memory_type = MemoryType::GPU,
+        });
+
         CommandBuffer cmd = device.AcquireCommandBuffer();
-        cmd.BuildAccelerationStructure(null_acceleration_structure, {}, 0, 0);
+        cmd.BuildAccelerationStructure(null_acceleration_structure, {}, 0, 0, scratch_buffer);
         device.Submit(cmd);
+
         null_vk_acceleration_structure = null_acceleration_structure->vk_acceleration_structure;
+        device.Destroy(scratch_buffer);
     }
 }
 
@@ -3865,7 +3958,7 @@ void Swapchain::Destroy(Device& device)
             device.texture_pool.Release(texture.Index());
         }
     }
-    swapchain_textures = {};
+    swapchain_textures.clear();
 
     if (swapchain_depth_texture.IsValid())
         device.Destroy(swapchain_depth_texture);
@@ -3875,7 +3968,7 @@ void Swapchain::Destroy(Device& device)
     {
         vkDestroySemaphore(device.vk_device, semaphore, nullptr);
     }
-    render_finished_semaphores = {};
+    render_finished_semaphores.clear();
 
     if (vk_swapchain)
         vkDestroySwapchainKHR(device.vk_device, vk_swapchain, nullptr);
@@ -3891,7 +3984,6 @@ void OffsetAllocator::Initialize(u32 total_size, u32 capacity)
     max_allocations = capacity;
     const size_t max_nodes = 2 * static_cast<size_t>(capacity) + 1;
     nodes.resize(max_nodes);
-    free_node_indices.resize(max_nodes);
     Reset();
 }
 
@@ -3907,6 +3999,7 @@ void OffsetAllocator::Reset()
 
     num_nodes = 0;
     num_free_nodes = 0;
+    free_node_head = NODE_UNUSED;
 
     const NodeIndex root_idx = CreateNode(0, size);
     AddToBin(root_idx);
@@ -4091,10 +4184,11 @@ OffsetAllocator::NodeIndex OffsetAllocator::FindFreeNodeIndex(u32 allocation_siz
 
 GFX_FORCEINLINE OffsetAllocator::NodeIndex OffsetAllocator::CreateNode(u32 offset, u32 node_size)
 {
-    NodeIndex node_idx = 0;
-    if (num_free_nodes > 0)
+    NodeIndex node_idx = free_node_head;
+    if (node_idx != NODE_UNUSED)
     {
-        node_idx = free_node_indices[--num_free_nodes];
+        free_node_head = nodes[node_idx].bin_next_idx;
+        --num_free_nodes;
     }
     else
     {
@@ -4116,7 +4210,9 @@ GFX_FORCEINLINE OffsetAllocator::NodeIndex OffsetAllocator::CreateNode(u32 offse
 
 GFX_FORCEINLINE void OffsetAllocator::ReleaseNode(NodeIndex node_idx)
 {
-    free_node_indices[num_free_nodes++] = node_idx;
+    nodes[node_idx].bin_next_idx = free_node_head;
+    free_node_head = node_idx;
+    ++num_free_nodes;
 }
 
 GFX_FORCEINLINE void OffsetAllocator::AddToBin(NodeIndex node_idx)
@@ -4215,14 +4311,14 @@ u32 OffsetAllocator::FindLowestSetBitIndexFrom(u32 mask, u32 start_bit_index)
     return bits ? static_cast<u32>(std::countr_zero(bits)) : INDEX_INVALID;
 }
 
-bool Buffer::PrepareBarrier(PipelineStage new_stages, StageAccess new_access, VkBufferMemoryBarrier2& barrier)
+bool Buffer::PrepareBarrier(PipelineStage& current_stages, StageAccess& current_access, PipelineStage new_stages, StageAccess new_access, VkBufferMemoryBarrier2& barrier) const
 {
-    const bool only_reads = !(access & StageAccess::AllWrites) && !(new_access & StageAccess::AllWrites);
-    const bool new_reader = (static_cast<u64>(new_stages) & ~static_cast<u64>(stages)) != 0 || (static_cast<u64>(new_access) & ~static_cast<u64>(access)) != 0;
-    if (stages == PipelineStage::None || (only_reads && !new_reader))
+    const bool only_reads = !(current_access & StageAccess::AllWrites) && !(new_access & StageAccess::AllWrites);
+    const bool new_reader = (static_cast<u64>(new_stages) & ~static_cast<u64>(current_stages)) != 0 || (static_cast<u64>(new_access) & ~static_cast<u64>(current_access)) != 0;
+    if (current_stages == PipelineStage::None || (only_reads && !new_reader))
     {
-        stages |= new_stages;
-        access |= new_access;
+        current_stages |= new_stages;
+        current_access |= new_access;
         return false;
     }
 
@@ -4230,8 +4326,8 @@ bool Buffer::PrepareBarrier(PipelineStage new_stages, StageAccess new_access, Vk
     {
         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
         .pNext = nullptr,
-        .srcStageMask = static_cast<VkPipelineStageFlags2>(stages),
-        .srcAccessMask = static_cast<VkAccessFlags2>(access),
+        .srcStageMask = static_cast<VkPipelineStageFlags2>(current_stages),
+        .srcAccessMask = static_cast<VkAccessFlags2>(current_access),
         .dstStageMask = static_cast<VkPipelineStageFlags2>(new_stages),
         .dstAccessMask = static_cast<VkAccessFlags2>(new_access),
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -4243,41 +4339,38 @@ bool Buffer::PrepareBarrier(PipelineStage new_stages, StageAccess new_access, Vk
 
     if (only_reads)
     {
-        stages |= new_stages;
-        access |= new_access;
+        current_stages |= new_stages;
+        current_access |= new_access;
     }
     else
     {
-        stages = new_stages;
-        access = new_access;
+        current_stages = new_stages;
+        current_access = new_access;
     }
     return true;
 }
 
-bool Texture::PrepareBarrier(TextureState new_state, VkImageMemoryBarrier2& barrier, PipelineStage new_stages, StageAccess new_access)
+bool Texture::PrepareBarrier(TextureState& current_state, PipelineStage& current_stages, StageAccess& current_access, TextureState new_state, PipelineStage new_stages, StageAccess new_access, VkImageMemoryBarrier2& barrier) const
 {
-    Texture& owner = parent.IsValid() ? parent.Get() : *this;
+    GFX_ASSERT(!parent.IsValid() && "invalid texture view, use the parent texture");
+    
     const TextureStateInfo info = GetTextureStateInfo(new_state);
     if (new_stages == PipelineStage::None)
-    {
         new_stages = info.stages;
-    }
     if (new_access == StageAccess::None)
-    {
         new_access = info.access;
-    }
 
-    const bool only_reads = owner.state == new_state && !(owner.access & StageAccess::AllWrites) && !(new_access & StageAccess::AllWrites);
-    const bool new_reader = (static_cast<u64>(new_stages) & ~static_cast<u64>(owner.stages)) != 0 || (static_cast<u64>(new_access) & ~static_cast<u64>(owner.access)) != 0;
-    if (owner.state == new_state && (owner.stages == PipelineStage::None || (only_reads && !new_reader)))
+    const bool only_reads = current_state == new_state && !(current_access & StageAccess::AllWrites) && !(new_access & StageAccess::AllWrites);
+    const bool new_reader = (static_cast<u64>(new_stages) & ~static_cast<u64>(current_stages)) != 0 || (static_cast<u64>(new_access) & ~static_cast<u64>(current_access)) != 0;
+    if (current_state == new_state && (current_stages == PipelineStage::None || (only_reads && !new_reader)))
     {
-        owner.stages |= new_stages;
-        owner.access |= new_access;
+        current_stages |= new_stages;
+        current_access |= new_access;
         return false;
     }
 
-    const PipelineStage src_stages = (owner.stages == PipelineStage::None && owner.state != TextureState::Undefined) ? PipelineStage::AllCommands : owner.stages;
-    const StageAccess src_access = static_cast<StageAccess>(static_cast<u64>(owner.access) & static_cast<u64>(StageAccess::AllWrites));
+    const PipelineStage src_stages = (current_stages == PipelineStage::None && current_state != TextureState::Undefined) ? PipelineStage::AllCommands : current_stages;
+    const StageAccess src_access = static_cast<StageAccess>(static_cast<u64>(current_access) & static_cast<u64>(StageAccess::AllWrites));
 
     barrier =
     {
@@ -4287,14 +4380,14 @@ bool Texture::PrepareBarrier(TextureState new_state, VkImageMemoryBarrier2& barr
         .srcAccessMask = static_cast<VkAccessFlags2>(src_access),
         .dstStageMask = static_cast<VkPipelineStageFlags2>(new_stages),
         .dstAccessMask = static_cast<VkAccessFlags2>(new_access),
-        .oldLayout = GetTextureStateInfo(owner.state).layout,
+        .oldLayout = GetTextureStateInfo(current_state).layout,
         .newLayout = info.layout,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .image = owner.vk_image,
+        .image = vk_image,
         .subresourceRange =
         {
-            .aspectMask = GetImageAspectFlags(owner.texture_format),
+            .aspectMask = GetImageAspectFlags(texture_format),
             .baseMipLevel = 0,
             .levelCount = VK_REMAINING_MIP_LEVELS,
             .baseArrayLayer = 0,
@@ -4302,16 +4395,16 @@ bool Texture::PrepareBarrier(TextureState new_state, VkImageMemoryBarrier2& barr
         },
     };
 
-    owner.state = new_state;
+    current_state = new_state;
     if (only_reads)
     {
-        owner.stages |= new_stages;
-        owner.access |= new_access;
+        current_stages |= new_stages;
+        current_access |= new_access;
     }
     else
     {
-        owner.stages = new_stages;
-        owner.access = new_access;
+        current_stages = new_stages;
+        current_access = new_access;
     }
     return true;
 }
@@ -4979,7 +5072,7 @@ void CommandBuffer::DispatchIndirect(Handle<Buffer> buffer, u64 offset) const
     vkCmdDispatchIndirect(vk_cmd_buffer, buffer->vk_buffer, offset);
 }
 
-void CommandBuffer::BuildAccelerationStructures(Span<const Handle<AccelerationStructure>> handles) const
+void CommandBuffer::BuildAccelerationStructures(Span<const Handle<AccelerationStructure>> handles, Handle<Buffer> scratch_buffer) const
 {
     for (const Handle<AccelerationStructure> handle : handles)
     {
@@ -4994,10 +5087,10 @@ void CommandBuffer::BuildAccelerationStructures(Span<const Handle<AccelerationSt
             RequireBuffer(input.transform_buffer, PipelineStage::AccelerationStructureBuild, StageAccess::ShaderRead);
     }
 
-    BuildAccelerationStructures(handles, false);
+    BuildAccelerationStructures(handles, scratch_buffer, false);
 }
 
-void CommandBuffer::BuildAccelerationStructure(Handle<AccelerationStructure> handle, Handle<Buffer> instances, u64 instances_offset, u32 num_instances, bool update) const
+void CommandBuffer::BuildAccelerationStructure(Handle<AccelerationStructure> handle, Handle<Buffer> instances, u64 instances_offset, u32 num_instances, Handle<Buffer> scratch_buffer, bool update) const
 {
     AccelerationStructure& structure = handle.Get();
     GFX_ASSERT(structure.level == AccelerationLevel::Top && num_instances <= structure.max_instances);
@@ -5014,7 +5107,7 @@ void CommandBuffer::BuildAccelerationStructure(Handle<AccelerationStructure> han
 
     structure.vk_geometry.geometry.instances.data.deviceAddress = instances_address;
     structure.num_primitives = num_instances;
-    BuildAccelerationStructures(Span<const Handle<AccelerationStructure>>(&handle, 1), update);
+    BuildAccelerationStructures(Span<const Handle<AccelerationStructure>>(&handle, 1), scratch_buffer, update);
 }
 
 void CommandBuffer::TraceRays(u32 width, u32 height, u32 depth) const
@@ -5063,54 +5156,103 @@ void CommandBuffer::InsertDebugLabel(const char* label, const Vec3& color)
         device->debug_utils.cmd_insert_label(vk_cmd_buffer, &label_ext);
 }
 
-void CommandBuffer::RequireTexture(Handle<Texture> texture, TextureState state, PipelineStage stages, StageAccess access) const
+void CommandBuffer::RequireTexture(Handle<Texture> texture, TextureState state, PipelineStage stages, StageAccess access, bool discard) const
 {
-    PendingBarriers& pending = *pending_barriers;
-    for (u32 i = 0; i < pending.num_texture_barriers; ++i)
+    const Handle<Texture> owner_handle = texture->parent.IsValid() ? texture->parent : texture;
+    const Texture& owner = owner_handle.Get();
+    const TextureStateInfo info = GetTextureStateInfo(state);
+    if (stages == PipelineStage::None)
+        stages = info.stages;
+    if (access == StageAccess::None)
+        access = info.access;
+
+    const bool can_discard = discard && !texture->parent.IsValid() && texture->num_mipmaps == 1 && texture->num_layers == 1;
+
+    std::vector<TrackedTexture>& tracked_textures = command_slot->tracked_textures;
+    u16& tracked_index = command_slot->texture_lookup[owner_handle.Index()];
+    if (tracked_index < tracked_textures.size() && tracked_textures[tracked_index].handle == owner_handle)
     {
-        if (pending.texture_barriers[i].image == texture->vk_image)
+        TrackedTexture& entry = tracked_textures[tracked_index];
+        PendingBarriers& pending = command_slot->pending_barriers;
+        for (u32 i = 0; i < pending.num_texture_barriers; ++i)
         {
-            FlushBarriers();
-            break;
+            if (pending.texture_barriers[i].image == owner.vk_image)
+            {
+                FlushBarriers();
+                break;
+            }
         }
+
+        if (pending.num_texture_barriers == pending.texture_barriers.size())
+            FlushBarriers();
+
+        entry.modified |= entry.state != state || (access & StageAccess::AllWrites);
+        if (owner.PrepareBarrier(entry.state, entry.stages, entry.access, state, stages, access, pending.texture_barriers[pending.num_texture_barriers]))
+        {
+            if (can_discard)
+                pending.texture_barriers[pending.num_texture_barriers].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            ++pending.num_texture_barriers;
+        }
+        return;
     }
 
-    if (pending.num_texture_barriers == pending.texture_barriers.size())
-        FlushBarriers();
-
-    if (texture->PrepareBarrier(state, pending.texture_barriers[pending.num_texture_barriers], stages, access))
-        ++pending.num_texture_barriers;
+    GFX_ASSERT(tracked_textures.size() <= UINT16_MAX);
+    tracked_index = static_cast<u16>(tracked_textures.size());
+    
+    tracked_textures.push_back(
+    {
+        .handle = owner_handle,
+        .initial_state = state,
+        .state = state,
+        .stages = stages,
+        .access = access,
+        .initial_discard = can_discard,
+        .modified = access & StageAccess::AllWrites,
+    });
 }
 
 void CommandBuffer::RequireBuffer(Handle<Buffer> buffer, PipelineStage stages, StageAccess access) const
 {
-    PendingBarriers& pending = *pending_barriers;
-    for (u32 i = 0; i < pending.num_buffer_barriers; ++i)
+    const Buffer& target = buffer.Get();
+    std::vector<TrackedBuffer>& tracked_buffers = command_slot->tracked_buffers;
+    u16& tracked_index = command_slot->buffer_lookup[buffer.Index()];
+    if (tracked_index < tracked_buffers.size() && tracked_buffers[tracked_index].handle == buffer)
     {
-        if (pending.buffer_barriers[i].buffer == buffer->vk_buffer)
+        TrackedBuffer& entry = tracked_buffers[tracked_index];
+        PendingBarriers& pending = command_slot->pending_barriers;
+        for (u32 i = 0; i < pending.num_buffer_barriers; ++i)
         {
-            FlushBarriers();
-            break;
+            if (pending.buffer_barriers[i].buffer == target.vk_buffer)
+            {
+                FlushBarriers();
+                break;
+            }
         }
+
+        if (pending.num_buffer_barriers == pending.buffer_barriers.size())
+            FlushBarriers();
+
+        entry.modified |= access & StageAccess::AllWrites;
+        if (target.PrepareBarrier(entry.stages, entry.access, stages, access, pending.buffer_barriers[pending.num_buffer_barriers]))
+            ++pending.num_buffer_barriers;
+        return;
     }
 
-    if (pending.num_buffer_barriers == pending.buffer_barriers.size())
-        FlushBarriers();
-
-    if (buffer->PrepareBarrier(stages, access, pending.buffer_barriers[pending.num_buffer_barriers]))
-        ++pending.num_buffer_barriers;
+    GFX_ASSERT(tracked_buffers.size() <= UINT16_MAX);
+    tracked_index = static_cast<u16>(tracked_buffers.size());
+    tracked_buffers.push_back(
+    {
+        .handle = buffer,
+        .stages = stages,
+        .access = access,
+        .modified = access & StageAccess::AllWrites,
+    });
 }
 
 void CommandBuffer::RequireAttachment(Handle<Texture> texture, TextureState state, bool discard, u32 width, u32 height, PipelineStage stages, StageAccess access) const
 {
     GFX_ASSERT(texture->texture_extent.x == width && texture->texture_extent.y == height && "different renderpass target sizes");
-    RequireTexture(texture, state, stages, access);
-    if (discard && !texture->parent.IsValid() && texture->num_mipmaps == 1 && texture->num_layers == 1)
-    {
-        PendingBarriers& pending = *pending_barriers;
-        GFX_ASSERT(pending.num_texture_barriers > 0);
-        pending.texture_barriers[pending.num_texture_barriers - 1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    }
+    RequireTexture(texture, state, stages, access, discard);
 }
 
 void CommandBuffer::RequireInput(const PassResource& input, PipelineStage default_stages) const
@@ -5131,8 +5273,11 @@ void CommandBuffer::RequireInput(const PassResource& input, PipelineStage defaul
         access |= StageAccess::IndirectRead;
     if (stages & PipelineStage::IndexInput)
         access |= StageAccess::IndexRead;
-    if (stages & (PipelineStage::AllShaders | PipelineStage::RayTracing))
+    if (stages & (PipelineStage::AllShaders | PipelineStage::Vertex | PipelineStage::Task | PipelineStage::Mesh | PipelineStage::RayTracing))
         access |= StageAccess::ShaderRead;
+    if (stages & (PipelineStage::AllGraphics | PipelineStage::AllCommands))
+        access |= StageAccess::MemoryRead;
+    GFX_ASSERT(access != StageAccess::None && "invalid input stage");
     RequireBuffer(input.buffer, stages, access);
 }
 
@@ -5154,7 +5299,7 @@ void CommandBuffer::RequireOutput(const PassResource& output, PipelineStage defa
 
 void CommandBuffer::FlushBarriers() const
 {
-    PendingBarriers& pending = *pending_barriers;
+    PendingBarriers& pending = command_slot->pending_barriers;
     if (pending.num_texture_barriers == 0 && pending.num_buffer_barriers == 0)
         return;
 
@@ -5216,10 +5361,10 @@ void CommandBuffer::BeginPassTiming(const char* name)
         return;
 
     Device::FrameData& frame_data = device->frame_data[frame_slot];
-    GFX_ASSERT(frame_data.num_timestamps + 2 <= GFX_MAX_QUERY_TIMESTAMPS && "out of timestamps");
+    const u32 query = frame_data.num_timestamps.fetch_add(2, std::memory_order_relaxed);
+    if (query + 2 > GFX_MAX_QUERY_TIMESTAMPS)
+        return;
 
-    const u32 query = frame_data.num_timestamps;
-    frame_data.num_timestamps += 2;
     frame_data.pass_names[query] = name;
     timestamp_end_index = query + 1;
     vkCmdWriteTimestamp2(vk_cmd_buffer, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, frame_data.query_pool, query);
@@ -5227,29 +5372,19 @@ void CommandBuffer::BeginPassTiming(const char* name)
 
 void CommandBuffer::EndPassTiming()
 {
-    const bool timestamps_supported = queue_type == QueueType::Compute ? device->compute_timestamps_supported : device->timestamps_supported;
-    if (!timestamps_supported)
+    if (timestamp_end_index == 0)
         return;
 
     vkCmdWriteTimestamp2(vk_cmd_buffer, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, device->frame_data[frame_slot].query_pool, timestamp_end_index);
+    timestamp_end_index = 0;
 }
 
-void CommandBuffer::BuildAccelerationStructures(Span<const Handle<AccelerationStructure>> handles, bool update) const
+void CommandBuffer::BuildAccelerationStructures(Span<const Handle<AccelerationStructure>> handles, Handle<Buffer> scratch_buffer, bool update) const
 {
     GFX_ASSERT(current_render_pass_type != RenderPassType::Graphics);
 
-    Handle<Buffer>& scratch_buffer = device->accelstruct_scratch_buffers[static_cast<u32>(queue_type)];
-    if (!scratch_buffer.IsValid())
-    {
-        scratch_buffer = device->CreateBuffer(
-        {
-            .debug_name = "accelstruct scratch",
-            .buffer_size = ACCELERATION_STRUCTURE_SCRATCH_SIZE,
-            .alignment = device->acceleration_structure_properties.minAccelerationStructureScratchOffsetAlignment,
-            .buffer_usage = BufferUsage::Storage,
-            .memory_type = MemoryType::GPU,
-        });
-    }
+    GFX_ASSERT((scratch_buffer->buffer_usage & BufferUsage::Storage) && "scratch buffer needs BufferUsage::Storage");
+    RequireBuffer(scratch_buffer, PipelineStage::AccelerationStructureBuild, StageAccess::AccelerationStructureRead | StageAccess::AccelerationStructureWrite);
 
     const VkDeviceAddress scratch_address = scratch_buffer->vk_device_address;
     VkAccelerationStructureBuildGeometryInfoKHR build_infos[MAX_ACCELERATION_STRUCTURE_BATCH] = {};
@@ -5260,11 +5395,12 @@ void CommandBuffer::BuildAccelerationStructures(Span<const Handle<AccelerationSt
 
     for (const Handle<AccelerationStructure> handle : handles)
     {
-        AccelerationStructure& structure = handle.Get();
-        GFX_ASSERT(!update || (structure.built && (structure.build & AccelerationBuild::Updatable)));
+        const AccelerationStructure& structure = handle.Get();
+        GFX_ASSERT(!update || (structure.build & AccelerationBuild::Updatable));
 
         const u64 scratch_size = update ? structure.update_scratch_size : structure.build_scratch_size;
-        if (count == MAX_ACCELERATION_STRUCTURE_BATCH || scratch_offset + scratch_size > ACCELERATION_STRUCTURE_SCRATCH_SIZE)
+        GFX_ASSERT(scratch_size <= scratch_buffer->buffer_size && "scratch buffer too small");
+        if (count == MAX_ACCELERATION_STRUCTURE_BATCH || scratch_offset + scratch_size > scratch_buffer->buffer_size)
         {
             device->ray_tracing_functions.cmd_build_acceleration_structs(vk_cmd_buffer, count, build_infos, range_pointers);
             count = 0;
@@ -5274,7 +5410,6 @@ void CommandBuffer::BuildAccelerationStructures(Span<const Handle<AccelerationSt
         if (count == 0)
         {
             Barrier(PipelineStage::AllCommands, StageAccess::AccelerationStructureWrite, PipelineStage::AccelerationStructureBuild, StageAccess::AccelerationStructureRead | StageAccess::AccelerationStructureWrite);
-            FlushBarriers();
         }
 
         build_infos[count] =
@@ -5293,7 +5428,6 @@ void CommandBuffer::BuildAccelerationStructures(Span<const Handle<AccelerationSt
         range_pointers[count] = &ranges[count];
         scratch_offset += scratch_size;
         ++count;
-        structure.built = true;
     }
 
     if (count > 0)
@@ -5304,69 +5438,81 @@ void CommandBuffer::BuildAccelerationStructures(Span<const Handle<AccelerationSt
 
 void CommandQueue::Initialize(Device& device, u32 family, u32 max_slots, VkSemaphore completion_semaphore)
 {
+    GFX_ASSERT(IsPow2(max_slots) && "command slot count must be a power of two");
     this->completion_semaphore = completion_semaphore;
     queue_family = family;
-    slot = 0;
+    next_slot.store(0, std::memory_order_relaxed);
+    num_open_command_buffers.store(0, std::memory_order_relaxed);
 
     vkGetDeviceQueue(device.vk_device, queue_family, 0, &vk_queue);
 
     const VkCommandPoolCreateInfo pool_info =
     {
         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+        .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
         .queueFamilyIndex = queue_family,
     };
-    GFX_CHECK(vkCreateCommandPool(device.vk_device, &pool_info, nullptr, &vk_command_pool));
 
-    vk_cmd_buffers.resize(max_slots);
-    const VkCommandBufferAllocateInfo alloc_info =
+    slots = std::vector<CommandSlot>(max_slots);
+    for (CommandSlot& slot : slots)
     {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-        .commandPool = vk_command_pool,
-        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-        .commandBufferCount = max_slots,
-    };
-    GFX_CHECK(vkAllocateCommandBuffers(device.vk_device, &alloc_info, vk_cmd_buffers.data()));
+        GFX_CHECK(vkCreateCommandPool(device.vk_device, &pool_info, nullptr, &slot.vk_command_pool));
 
-    slot_timeline_values.resize(max_slots);
-    pending_barriers.resize(max_slots);
-    for (u32 i = 0; i < max_slots; ++i)
-    {
-        device.SetDebugName(vk_cmd_buffers[i], "gfx cmd");
+        VkCommandBuffer buffers[2] = {};
+        const VkCommandBufferAllocateInfo alloc_info =
+        {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool = slot.vk_command_pool,
+            .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+            .commandBufferCount = 2,
+        };
+        
+        GFX_CHECK(vkAllocateCommandBuffers(device.vk_device, &alloc_info, buffers));
+        
+        slot.vk_cmd_buffer = buffers[0];
+        slot.vk_cmd_barrier_buffer = buffers[1];
+        device.SetDebugName(slot.vk_cmd_buffer, "gfx cmd");
+        device.SetDebugName(slot.vk_cmd_barrier_buffer, "gfx barrier cmd");
+        
+        slot.tracked_textures.reserve(GFX_INITIAL_TRACKED_TEXTURES);
+        slot.tracked_buffers.reserve(GFX_INITIAL_TRACKED_TEXTURES);
+        slot.texture_lookup.resize(device.texture_pool.Capacity());
+        slot.buffer_lookup.resize(device.buffer_pool.Capacity());
     }
 }
 
 void CommandQueue::Shutdown(Device& device)
 {
-    if (vk_command_pool)
-    {
-        vkDestroyCommandPool(device.vk_device, vk_command_pool, nullptr);
-        vk_command_pool = nullptr;
-    }
-    vk_cmd_buffers.clear();
-    slot_timeline_values.clear();
-    pending_barriers.clear();
+    for (const CommandSlot& slot : slots)
+        vkDestroyCommandPool(device.vk_device, slot.vk_command_pool, nullptr);
+    
+    slots.clear();
 }
 
 CommandBuffer CommandQueue::Acquire(Device& device)
 {
-    GFX_ASSERT(slot_timeline_values[slot] != UINT64_MAX && "command buffer slot reused before it was submitted");
+    const u32 slot_idx = next_slot.fetch_add(1, std::memory_order_relaxed) & static_cast<u32>(slots.size() - 1);
+    CommandSlot& slot = slots[slot_idx];
+    
+    const u64 wait_value = slot.timeline_value.exchange(UINT64_MAX, std::memory_order_acquire);
+    GFX_ASSERT(wait_value != UINT64_MAX && "command buffer slot reused before it was submitted");
 
-    const VkSemaphoreWaitInfo wait_info =
+    if (wait_value > 0)
     {
-        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-        .pNext = nullptr,
-        .flags = 0,
-        .semaphoreCount = 1,
-        .pSemaphores = &completion_semaphore,
-        .pValues = &slot_timeline_values[slot],
-    };
-    GFX_CHECK(vkWaitSemaphores(device.vk_device, &wait_info, UINT64_MAX));
-    slot_timeline_values[slot] = UINT64_MAX;
+        const VkSemaphoreWaitInfo wait_info =
+        {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+            .semaphoreCount = 1,
+            .pSemaphores = &completion_semaphore,
+            .pValues = &wait_value,
+        };
+        GFX_CHECK(vkWaitSemaphores(device.vk_device, &wait_info, UINT64_MAX));
+    }
 
-    const VkCommandBuffer cmd = vk_cmd_buffers[slot];
-    GFX_CHECK(vkResetCommandBuffer(cmd, 0));
-    ++num_open_command_buffers;
+    GFX_CHECK(vkResetCommandPool(device.vk_device, slot.vk_command_pool, 0));
+    num_open_command_buffers.fetch_add(1, std::memory_order_relaxed);
 
     const VkCommandBufferBeginInfo begin =
     {
@@ -5375,60 +5521,217 @@ CommandBuffer CommandQueue::Acquire(Device& device)
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
         .pInheritanceInfo = nullptr
     };
-    GFX_CHECK(vkBeginCommandBuffer(cmd, &begin));
+    GFX_CHECK(vkBeginCommandBuffer(slot.vk_cmd_buffer, &begin));
+
+    slot.pending_barriers.num_texture_barriers = 0;
+    slot.pending_barriers.num_buffer_barriers = 0;
+    slot.tracked_textures.clear();
+    slot.tracked_buffers.clear();
 
     CommandBuffer cmd_buf{};
     cmd_buf.device = &device;
-    cmd_buf.vk_cmd_buffer = cmd;
-    cmd_buf.cmd_slot_idx = slot;
-    cmd_buf.pending_barriers = &pending_barriers[slot];
-    pending_barriers[slot].num_texture_barriers = 0;
-    pending_barriers[slot].num_buffer_barriers = 0;
-
-    slot = (slot + 1) % static_cast<u32>(vk_cmd_buffers.size());
-
+    cmd_buf.vk_cmd_buffer = slot.vk_cmd_buffer;
+    cmd_buf.command_slot = &slot;
     return cmd_buf;
 }
 
 void CommandQueue::End(const CommandBuffer& cmd, u64 timeline_value)
 {
-    GFX_ASSERT(cmd.cmd_slot_idx < static_cast<u32>(vk_cmd_buffers.size()));
-    GFX_ASSERT(cmd.vk_cmd_buffer == vk_cmd_buffers[cmd.cmd_slot_idx]);
-    GFX_ASSERT(num_open_command_buffers > 0 && "double submit");
+    GFX_ASSERT(cmd.command_slot && "invalid command buffer");
+    CommandSlot& slot = *cmd.command_slot;
+    GFX_ASSERT(slot.timeline_value.load(std::memory_order_relaxed) == UINT64_MAX && "double submit");
+    GFX_ASSERT(cmd.current_render_pass_type == RenderPassType::None && "pass still open");
 
     cmd.FlushBarriers();
     GFX_CHECK(vkEndCommandBuffer(cmd.vk_cmd_buffer));
-    --num_open_command_buffers;
-    slot_timeline_values[cmd.cmd_slot_idx] = timeline_value;
+
+    num_open_command_buffers.fetch_sub(1, std::memory_order_relaxed);
+    slot.timeline_value.store(timeline_value, std::memory_order_release);
 }
 
-void CommandQueue::Submit(const CommandBuffer& cmd, u64 timeline_value, Span<VkSemaphoreSubmitInfo> waits, Span<VkSemaphoreSubmitInfo> signals, VkCommandBuffer upload_cmd)
+struct SubmitBuilder
 {
-    End(cmd, timeline_value);
-
-    const VkCommandBufferSubmitInfo submit_infos[] =
+    explicit SubmitBuilder(Device& device)
+        : device(device)
     {
-        {
-            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
-            .pNext = nullptr,
-            .commandBuffer = upload_cmd,
-            .deviceMask = 0
-        },
-        {
-            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
-            .pNext = nullptr,
-            .commandBuffer = cmd.vk_cmd_buffer,
-            .deviceMask = 0
-        },
+    }
+
+    Span<const VkCommandBufferSubmitInfo> Build(Span<const CommandBuffer> cmds, VkCommandBuffer upload_cmd);
+
+  private:
+    bool NeedsBarrier(const CommandSlot& slot) const;
+    void BeginBarrier(const CommandBuffer& cmd);
+    void EndBarrier();
+    void TransitionTextures(const CommandSlot& slot);
+    void MarkResourcesUsed(const CommandSlot& slot);
+
+    Device& device;
+    CommandBuffer barrier_cmd;
+    std::array<VkCommandBufferSubmitInfo, GFX_MAX_COMMAND_SLOTS * 2 + 1> submit_infos = {};
+    u32 num_submit_infos = 0;
+};
+
+Span<const VkCommandBufferSubmitInfo> SubmitBuilder::Build(Span<const CommandBuffer> cmds, VkCommandBuffer upload_cmd)
+{
+    if (upload_cmd)
+        submit_infos[num_submit_infos++] = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = upload_cmd };
+
+    for (const CommandBuffer& cmd : cmds)
+    {
+        const CommandSlot& slot = *cmd.command_slot;
+        if (NeedsBarrier(slot))
+            BeginBarrier(cmd);
+
+        TransitionTextures(slot);
+        MarkResourcesUsed(slot);
+        submit_infos[num_submit_infos++] = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cmd.vk_cmd_buffer };
+    }
+    EndBarrier();
+
+    return Span<const VkCommandBufferSubmitInfo>(submit_infos.data(), num_submit_infos);
+}
+
+bool SubmitBuilder::NeedsBarrier(const CommandSlot& slot) const
+{
+    const bool is_first = barrier_cmd.vk_cmd_buffer == nullptr;
+    if (is_first)
+        return true;
+
+    const u64 batch = device.batch_index;
+    for (const TrackedTexture& tracked : slot.tracked_textures)
+    {
+        const Texture& texture = device.texture_pool.GetByIndex(tracked.handle.Index());
+        const bool used = texture.last_used_batch == batch;
+        const bool modified = tracked.modified || texture.last_modified_batch == batch;
+        const bool layout_changes = texture.state != tracked.initial_state;
+        if (used && (modified || layout_changes))
+            return true;
+    }
+
+    for (const TrackedBuffer& tracked : slot.tracked_buffers)
+    {
+        const Buffer& buffer = device.buffer_pool.GetByIndex(tracked.handle.Index());
+        const bool used = buffer.last_used_batch == batch;
+        const bool modified = tracked.modified || buffer.last_modified_batch == batch;
+        if (used && modified)
+            return true;
+    }
+
+    return false;
+}
+
+void SubmitBuilder::BeginBarrier(const CommandBuffer& cmd)
+{
+    EndBarrier();
+
+    const VkCommandBufferBeginInfo begin =
+    {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .pNext = nullptr,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+        .pInheritanceInfo = nullptr,
     };
+
+    ++device.batch_index;
+    barrier_cmd = cmd;
+    barrier_cmd.vk_cmd_buffer = cmd.command_slot->vk_cmd_barrier_buffer;
+    GFX_CHECK(vkBeginCommandBuffer(barrier_cmd.vk_cmd_buffer, &begin));
+    submit_infos[num_submit_infos++] = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = barrier_cmd.vk_cmd_buffer };
+}
+
+void SubmitBuilder::EndBarrier()
+{
+    if (!barrier_cmd.vk_cmd_buffer)
+        return;
+
+    const VkMemoryBarrier2 memory_barrier =
+    {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .pNext = nullptr,
+        .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+    };
+
+    PendingBarriers& pending = barrier_cmd.command_slot->pending_barriers;
+    const VkDependencyInfo dependency_info =
+    {
+        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .pNext = nullptr,
+        .dependencyFlags = 0,
+        .memoryBarrierCount = 1,
+        .pMemoryBarriers = &memory_barrier,
+        .imageMemoryBarrierCount = pending.num_texture_barriers,
+        .pImageMemoryBarriers = pending.texture_barriers.data(),
+    };
+    vkCmdPipelineBarrier2(barrier_cmd.vk_cmd_buffer, &dependency_info);
+    pending.num_texture_barriers = 0;
+
+    GFX_CHECK(vkEndCommandBuffer(barrier_cmd.vk_cmd_buffer));
+    barrier_cmd.vk_cmd_buffer = nullptr;
+}
+
+void SubmitBuilder::TransitionTextures(const CommandSlot& slot)
+{
+    PendingBarriers& pending = barrier_cmd.command_slot->pending_barriers;
+    for (const TrackedTexture& tracked : slot.tracked_textures)
+    {
+        Texture& texture = device.texture_pool.GetByIndex(tracked.handle.Index());
+        if (tracked.initial_discard)
+            texture.state = TextureState::Undefined;
+
+        if (texture.state != tracked.initial_state)
+        {
+            if (pending.num_texture_barriers == pending.texture_barriers.size())
+                barrier_cmd.FlushBarriers();
+
+            PipelineStage stages = PipelineStage::AllCommands;
+            StageAccess access = StageAccess::MemoryWrite;
+            texture.PrepareBarrier(texture.state, stages, access, tracked.initial_state, PipelineStage::AllCommands, StageAccess::MemoryRead | StageAccess::MemoryWrite, pending.texture_barriers[pending.num_texture_barriers++]);
+        }
+
+        texture.state = tracked.state;
+    }
+}
+
+void SubmitBuilder::MarkResourcesUsed(const CommandSlot& slot)
+{
+    for (const TrackedTexture& tracked : slot.tracked_textures)
+    {
+        Texture& texture = device.texture_pool.GetByIndex(tracked.handle.Index());
+        texture.last_used_batch = device.batch_index;
+        if (tracked.modified)
+            texture.last_modified_batch = device.batch_index;
+    }
+
+    for (const TrackedBuffer& tracked : slot.tracked_buffers)
+    {
+        Buffer& buffer = device.buffer_pool.GetByIndex(tracked.handle.Index());
+        buffer.last_used_batch = device.batch_index;
+        if (tracked.modified)
+            buffer.last_modified_batch = device.batch_index;
+    }
+}
+
+void CommandQueue::Submit(Device& device, Span<const CommandBuffer> cmds, u64 timeline_value, Span<VkSemaphoreSubmitInfo> waits, Span<VkSemaphoreSubmitInfo> signals, VkCommandBuffer upload_cmd)
+{
+    for (const CommandBuffer& cmd : cmds)
+    {
+        GFX_ASSERT(cmd.queue_type == cmds[0].queue_type && "mixed queue types");
+        End(cmd, timeline_value);
+    }
+
+    SubmitBuilder builder(device);
+    const Span<const VkCommandBufferSubmitInfo> submit_infos = builder.Build(cmds, upload_cmd);
 
     const VkSubmitInfo2 info =
     {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
         .waitSemaphoreInfoCount = static_cast<u32>(waits.size()),
         .pWaitSemaphoreInfos = waits.data(),
-        .commandBufferInfoCount = upload_cmd ? 2u : 1u,
-        .pCommandBufferInfos = upload_cmd ? &submit_infos[0] : &submit_infos[1],
+        .commandBufferInfoCount = static_cast<u32>(submit_infos.size()),
+        .pCommandBufferInfos = submit_infos.data(),
         .signalSemaphoreInfoCount = static_cast<u32>(signals.size()),
         .pSignalSemaphoreInfos = signals.data(),
     };
@@ -5478,9 +5781,6 @@ void UploadRing::WriteBuffer(Device& device, Handle<Buffer> destination, const v
             },
         });
     }
-
-    target.stages = PipelineStage::None;
-    target.access = StageAccess::None;
 }
 
 void UploadRing::WriteTexture(Device& device, Handle<Texture> destination, const void* source)
@@ -5555,8 +5855,6 @@ void UploadRing::WriteTexture(Device& device, Handle<Texture> destination, const
     copies.back().upload_end = true;
 
     texture.state = final_state;
-    texture.stages = PipelineStage::None;
-    texture.access = StageAccess::None;
 }
 
 void UploadRing::WriteShaderBindingTable(Device& device, const Pipeline& pipeline)
@@ -5592,9 +5890,6 @@ void UploadRing::WriteShaderBindingTable(Device& device, const Pipeline& pipelin
             .size = target.buffer_size,
         },
     });
-
-    target.stages = PipelineStage::None;
-    target.access = StageAccess::None;
 }
 
 void UploadRing::Commit(Device& device, u64 timeline_value)
@@ -5713,6 +6008,8 @@ void TempAllocator::Initialize(Device& device)
     const Buffer& temp_buffer = buffer.Get();
     data = static_cast<u8*>(temp_buffer.mapped_memory);
     gpu_address = temp_buffer.vk_device_address;
+    head.store(device.last_frame_index * GFX_TEMP_FRAME_SIZE, std::memory_order_relaxed);
+    end = (device.last_frame_index + 1) * GFX_TEMP_FRAME_SIZE;
 
     GFX_LOG("Temp memory: %llu MB x %u frames", static_cast<u64>(GFX_TEMP_FRAME_SIZE) >> 20, GFX_MAX_FRAMES_IN_FLIGHT);
 }
@@ -5725,13 +6022,14 @@ void TempAllocator::Shutdown(Device& device)
 
 void TempAllocator::NewFrame(u32 frame)
 {
-    head = frame * GFX_TEMP_FRAME_SIZE;
-    end = head + GFX_TEMP_FRAME_SIZE;
+    head.store(frame * GFX_TEMP_FRAME_SIZE, std::memory_order_relaxed);
+    end = (frame + 1) * GFX_TEMP_FRAME_SIZE;
 }
 
 void TempAllocator::EndFrame()
 {
-    head = 0;
+    peak = std::max(peak, head.load(std::memory_order_relaxed) - (end - GFX_TEMP_FRAME_SIZE));
+    head.store(0, std::memory_order_relaxed);
     end = 0;
 }
 
@@ -5740,12 +6038,15 @@ TempAllocation TempAllocator::Allocate(u64 size, u64 alignment)
     GFX_ASSERT(alignment > 0);
     GFX_ASSERT(end != 0 && "Allocate between NewFrame and SubmitFrame");
 
-    const u64 frame_start = end - GFX_TEMP_FRAME_SIZE;
-    const u64 offset = AlignUpToMultiple(head, alignment);
-    GFX_ASSERT(offset <= end && size <= end - offset && "Temp memory overflow");
-
-    head = offset + size;
-    peak = std::max(peak, head - frame_start);
+    u64 current = head.load(std::memory_order_relaxed);
+    u64 offset = 0;
+    u64 next = 0;
+    do
+    {
+        offset = AlignUpToMultiple(current, alignment);
+        GFX_ASSERT(offset <= end && size <= end - offset && "Temp memory overflow");
+        next = offset + size;
+    } while (!head.compare_exchange_weak(current, next, std::memory_order_relaxed));
 
     return
     {
@@ -5756,7 +6057,8 @@ TempAllocation TempAllocator::Allocate(u64 size, u64 alignment)
     };
 }
 
-Device::Device(const DeviceConfig& config, u32 device_index) : device_index(device_index)
+Device::Device(const DeviceConfig& config, u32 device_index)
+    : device_index(device_index)
 {
     buffer_pool.Initialize(config.max_buffers, device_index);
     texture_pool.Initialize(config.max_textures, device_index);
@@ -5845,9 +6147,6 @@ void Device::Shutdown()
     }
 
     swapchain.Destroy(*this);
-    for (Handle<Buffer> scratch_buffer : accelstruct_scratch_buffers)
-        Destroy(scratch_buffer);
-
     temp_allocator.Shutdown(*this);
     upload_ring.Shutdown(*this);
     graphics_queue.Shutdown(*this);
@@ -5918,9 +6217,16 @@ void Device::Shutdown()
 
 Handle<ShaderModule> Device::CreateShader(const ShaderDesc& desc)
 {
-    GFX_ASSERT(!desc.byte_code.empty() && desc.byte_code.size() % 4 == 0 && "invalid spirv bytecode");
+    GFX_ASSERT_MAIN_THREAD();
+    const char* debug_name = desc.debug_name ? desc.debug_name : "";
     const char* entry_name = desc.entry_name ? desc.entry_name : "main";
     GFX_ASSERT(strlen(entry_name) < sizeof(ShaderModule::entry_name) && "entry name too long");
+
+    if (desc.byte_code.empty() || desc.byte_code.size() % 4 != 0)
+    {
+        GFX_LOG_ERROR("Failed to create shader '%s' (invalid spirv size %llu)", debug_name, static_cast<u64>(desc.byte_code.size()));
+        return {};
+    }
 
     const VkShaderModuleCreateInfo shader_info =
     {
@@ -5935,7 +6241,7 @@ Handle<ShaderModule> Device::CreateShader(const ShaderDesc& desc)
     const VkResult result = vkCreateShaderModule(vk_device, &shader_info, nullptr, &vk_module);
     if (result != VK_SUCCESS)
     {
-        GFX_LOG_ERROR("Failed to create Vulkan shader '%s' (%s)", desc.debug_name ? desc.debug_name : "", string_VkResult(result));
+        GFX_LOG_ERROR("Failed to create Vulkan shader '%s' (%s)", debug_name, string_VkResult(result));
         return {};
     }
 
@@ -5944,14 +6250,20 @@ Handle<ShaderModule> Device::CreateShader(const ShaderDesc& desc)
     const SpvReflectResult reflect_result = spvReflectCreateShaderModule(desc.byte_code.size(), desc.byte_code.data(), &reflection);
     if (reflect_result != SPV_REFLECT_RESULT_SUCCESS)
     {
-        GFX_LOG_ERROR("Failed to reflect spirv shader '%s' (%d)", desc.debug_name, reflect_result);
+        GFX_LOG_ERROR("Failed to reflect spirv shader '%s' (%d)", debug_name, reflect_result);
         vkDestroyShaderModule(vk_device, vk_module, nullptr);
         return {};
     }
 
     const SpvReflectEntryPoint* entry_point = spvReflectGetEntryPoint(&reflection, entry_name);
-    GFX_ASSERT(entry_point && "no entry point");
-    GFX_ASSERT(static_cast<VkShaderStageFlagBits>(entry_point->shader_stage) == static_cast<VkShaderStageFlagBits>(desc.stage) && "invalid shader stage");
+    const VkShaderStageFlagBits stage = static_cast<VkShaderStageFlagBits>(desc.stage);
+    if (!entry_point || static_cast<VkShaderStageFlagBits>(entry_point->shader_stage) != stage)
+    {
+        GFX_LOG_ERROR("Failed to create shader '%s': (no %s entry point '%s')", debug_name, string_VkShaderStageFlagBits(stage), entry_name);
+        spvReflectDestroyShaderModule(&reflection);
+        vkDestroyShaderModule(vk_device, vk_module, nullptr);
+        return {};
+    }
 #endif
 
     Handle<ShaderModule> handle = shader_module_pool.Alloc();
@@ -5975,6 +6287,25 @@ Handle<ShaderModule> Device::CreateShader(const ShaderDesc& desc)
 
 Handle<Pipeline> Device::CreatePipeline(const PipelineDesc& desc)
 {
+    GFX_ASSERT_MAIN_THREAD();
+    const char* debug_name = desc.debug_name ? desc.debug_name : "";
+
+    const bool has_vertex_stage = desc.VS.IsValid() || desc.MS.IsValid();
+    const bool needs_fragment_shader = desc.num_color_targets > 0;
+    if (!has_vertex_stage || (needs_fragment_shader && !desc.FS.IsValid()))
+    {
+        GFX_LOG_ERROR("Failed to create graphics pipeline '%s' (missing shader)", debug_name);
+        return {};
+    }
+
+    const u32 num_samples = desc.num_samples == 0 ? 1u : desc.num_samples;
+    const VkSampleCountFlags supported_samples = device_properties.limits.framebufferColorSampleCounts & device_properties.limits.framebufferDepthSampleCounts;
+    if (!(supported_samples & num_samples))
+    {
+        GFX_LOG_ERROR("Failed to create graphics pipeline '%s' (%u invalid samples)", debug_name, num_samples);
+        return {};
+    }
+
     VkPipelineVertexInputStateCreateInfo vertex_input_state =
     {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
@@ -6022,10 +6353,6 @@ Handle<Pipeline> Device::CreatePipeline(const PipelineDesc& desc)
         .scissorCount = 1,
         .pScissors = nullptr,
     };
-
-    const u32 num_samples = desc.num_samples == 0 ? 1u : desc.num_samples;
-    const VkSampleCountFlags supported_samples = device_properties.limits.framebufferColorSampleCounts & device_properties.limits.framebufferDepthSampleCounts;
-    GFX_ASSERT((supported_samples & num_samples));
 
     VkPipelineMultisampleStateCreateInfo multisample_state =
     {
@@ -6174,7 +6501,7 @@ Handle<Pipeline> Device::CreatePipeline(const PipelineDesc& desc)
     const VkResult result = vkCreateGraphicsPipelines(vk_device, nullptr, 1, &pipeline_info, nullptr, &vk_pipeline);
     if (result != VK_SUCCESS)
     {
-        GFX_LOG_ERROR("Failed to create graphics pipeline '%s' (%s)", desc.debug_name ? desc.debug_name : "", string_VkResult(result));
+        GFX_LOG_ERROR("Failed to create graphics pipeline '%s' (%s)", debug_name, string_VkResult(result));
         return {};
     }
 
@@ -6210,6 +6537,15 @@ Handle<Pipeline> Device::CreatePipeline(const PipelineDesc& desc)
 
 Handle<Pipeline> Device::CreateComputePipeline(const PipelineDesc& desc)
 {
+    GFX_ASSERT_MAIN_THREAD();
+    const char* debug_name = desc.debug_name ? desc.debug_name : "";
+
+    if (!desc.CS.IsValid())
+    {
+        GFX_LOG_ERROR("Failed to create compute pipeline '%s' (missing shader)", debug_name);
+        return {};
+    }
+
     const VkPipelineShaderStageCreateInfo stage =
     {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -6236,7 +6572,7 @@ Handle<Pipeline> Device::CreateComputePipeline(const PipelineDesc& desc)
     const VkResult result = vkCreateComputePipelines(vk_device, nullptr, 1, &create_info, nullptr, &vk_pipeline);
     if (result != VK_SUCCESS)
     {
-        GFX_LOG_ERROR("Failed to create compute pipeline '%s' (%s)", desc.debug_name ? desc.debug_name : "", string_VkResult(result));
+        GFX_LOG_ERROR("Failed to create compute pipeline '%s' (%s)", debug_name, string_VkResult(result));
         return {};
     }
 
@@ -6260,11 +6596,13 @@ Handle<Pipeline> Device::CreateComputePipeline(const PipelineDesc& desc)
 
 Handle<Pipeline> Device::CreateRayTracingPipeline(const RayTracingPipelineDesc& desc)
 {
+    GFX_ASSERT_MAIN_THREAD();
     GFX_ASSERT(ray_tracing_functions.create_pipelines && "Raytracing is not enabled");
     GFX_ASSERT(desc.max_recursion <= ray_tracing_properties.maxRayRecursionDepth);
     GFX_ASSERT(desc.ray_miss.size() <= MAX_RAY_MISS_SHADERS && "too many miss shaders");
     GFX_ASSERT(desc.hit_groups.size() <= MAX_HIT_GROUPS && "too many hit groups");
 
+    const char* debug_name = desc.debug_name ? desc.debug_name : "";
     const u64 num_miss = desc.ray_miss.size();
     const u64 num_hit = desc.hit_groups.size();
 
@@ -6321,6 +6659,12 @@ Handle<Pipeline> Device::CreateRayTracingPipeline(const RayTracingPipelineDesc& 
     VkPipelineShaderStageCreateInfo stages[MAX_SHADERS];
     for (u32 i = 0; i < num_shaders; ++i)
     {
+        if (!shaders[i].IsValid())
+        {
+            GFX_LOG_ERROR("Failed to create ray tracing pipeline '%s' (missing shader)", debug_name);
+            return {};
+        }
+
         const ShaderModule& shader = shaders[i].Get();
         stages[i] =
         {
@@ -6346,7 +6690,7 @@ Handle<Pipeline> Device::CreateRayTracingPipeline(const RayTracingPipelineDesc& 
     const VkResult result = ray_tracing_functions.create_pipelines(vk_device, nullptr, nullptr, 1, &create_info, nullptr, &vk_pipeline);
     if (result != VK_SUCCESS)
     {
-        GFX_LOG_ERROR("Failed to create ray tracing pipeline '%s' (%s)", desc.debug_name ? desc.debug_name : "", string_VkResult(result));
+        GFX_LOG_ERROR("Failed to create ray tracing pipeline '%s' (%s)", debug_name, string_VkResult(result));
         return {};
     }
 
@@ -6375,6 +6719,12 @@ Handle<Pipeline> Device::CreateRayTracingPipeline(const RayTracingPipelineDesc& 
         .buffer_usage = BufferUsage::ShaderBindingTable,
         .memory_type = MemoryType::GPU,
     });
+
+    if (!binding_table.buffer.IsValid())
+    {
+        Destroy(handle);
+        return {};
+    }
 
     const VkDeviceAddress buffer_address = binding_table.buffer->vk_device_address;
     const VkDeviceAddress address = AlignUpToMultiple(buffer_address, base_alignment);
@@ -6418,9 +6768,8 @@ Handle<Pipeline> Device::CreateRayTracingPipeline(const RayTracingPipelineDesc& 
 
 Handle<Buffer> Device::CreateBuffer(const BufferDesc& desc)
 {
-    Handle<Buffer> handle = buffer_pool.Alloc();
-
-    Buffer& buffer = handle.Get();
+    GFX_ASSERT_MAIN_THREAD();
+    Buffer buffer = {};
     buffer.buffer_size = desc.buffer_size;
     buffer.buffer_usage = desc.buffer_usage;
     buffer.memory_type = desc.memory_type;
@@ -6445,7 +6794,8 @@ Handle<Buffer> Device::CreateBuffer(const BufferDesc& desc)
     }
     GFX_ASSERT(IsPow2(desc.alignment));
     const u64 input_alignment = (desc.buffer_usage & BufferUsage::AccelerationStructureInput) ? ACCELERATION_STRUCTURE_INPUT_ALIGNMENT : 1;
-    const u64 min_alignment = std::max(desc.alignment, input_alignment);
+    const u64 scratch_alignment = (desc.buffer_usage & BufferUsage::Storage) ? acceleration_structure_properties.minAccelerationStructureScratchOffsetAlignment : 1;
+    const u64 min_alignment = std::max({desc.alignment, input_alignment, scratch_alignment});
 
 #if GFX_USE_VMA
     VmaAllocationCreateInfo vma_alloc_info =
@@ -6469,14 +6819,27 @@ Handle<Buffer> Device::CreateBuffer(const BufferDesc& desc)
     }
 
     VmaAllocationInfo alloc_info = {};
-    GFX_CHECK(vmaCreateBufferWithAlignment(vma_allocator, &buffer_create_info, &vma_alloc_info, min_alignment, &buffer.vk_buffer, &buffer.vk_allocation, &alloc_info));
+    const VkResult result = vmaCreateBufferWithAlignment(vma_allocator, &buffer_create_info, &vma_alloc_info, min_alignment, &buffer.vk_buffer, &buffer.vk_allocation, &alloc_info);
     buffer.mapped_memory = alloc_info.pMappedData;
 #else
-    GFX_CHECK(vkCreateBuffer(vk_device, &buffer_create_info, nullptr, &buffer.vk_buffer));
-    buffer.vk_allocation = gpu_allocator.AllocateBuffer(*this, buffer.vk_buffer, desc.memory_type, min_alignment);
+    VkResult result = vkCreateBuffer(vk_device, &buffer_create_info, nullptr, &buffer.vk_buffer);
+    if (result == VK_SUCCESS)
+    {
+        buffer.vk_allocation = gpu_allocator.AllocateBuffer(*this, buffer.vk_buffer, desc.memory_type, min_alignment);
+        if (!buffer.vk_allocation.vk_memory)
+        {
+            vkDestroyBuffer(vk_device, buffer.vk_buffer, nullptr);
+            result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+    }
     if (desc.memory_type != MemoryType::GPU)
         buffer.mapped_memory = buffer.vk_allocation.mapped_memory;
 #endif
+    if (result != VK_SUCCESS)
+    {
+        GFX_LOG_ERROR("Failed to create buffer '%s', %llu bytes (%s)", desc.debug_name ? desc.debug_name : "", desc.buffer_size, string_VkResult(result));
+        return {};
+    }
 
     if (device_address)
     {
@@ -6494,11 +6857,13 @@ Handle<Buffer> Device::CreateBuffer(const BufferDesc& desc)
         SetDebugName(buffer.vk_buffer, desc.debug_name);
     }
 
+    const Handle<Buffer> handle = buffer_pool.Alloc(std::move(buffer));
+
     if (desc.data)
     {
         GFX_ASSERT(desc.memory_type != MemoryType::GPU_CPU && "not supported");
         if (desc.memory_type == MemoryType::CPU_GPU)
-            memcpy(buffer.mapped_memory, desc.data, desc.buffer_size);
+            memcpy(handle->mapped_memory, desc.data, desc.buffer_size);
         else if (desc.memory_type == MemoryType::GPU)
             upload_ring.WriteBuffer(*this, handle, desc.data);
     }
@@ -6508,10 +6873,17 @@ Handle<Buffer> Device::CreateBuffer(const BufferDesc& desc)
 
 Handle<Texture> Device::CreateTexture(const TextureDesc& desc)
 {
+    GFX_ASSERT_MAIN_THREAD();
     GFX_ASSERT(desc.texture_usage != TextureUsage::None && "Invalid TextureUsage");
     GFX_ASSERT(desc.memory_type == MemoryType::GPU && "Textures must use MemoryType::GPU");
-    GFX_ASSERT(IsFormatSupported(desc.texture_format, desc.texture_usage) && "Not supported texture format");
     GFX_ASSERT(desc.texture_extent.x > 0 && desc.texture_extent.y > 0 && desc.texture_extent.z > 0 && "Invalid size");
+    const char* debug_name = desc.debug_name ? desc.debug_name : "";
+
+    if (!IsFormatSupported(desc.texture_format, desc.texture_usage))
+    {
+        GFX_LOG_ERROR("Failed to create texture '%s' (%s not supported)", debug_name, string_VkFormat(static_cast<VkFormat>(desc.texture_format)));
+        return {};
+    }
 
     u32 num_layers = desc.num_layers;
     if (desc.texture_type == TextureType::TextureCube && num_layers <= 1)
@@ -6529,14 +6901,16 @@ Handle<Texture> Device::CreateTexture(const TextureDesc& desc)
 
     const u32 num_samples = desc.num_samples == 0 ? 1u : desc.num_samples;
     const VkSampleCountFlags supported_samples = device_properties.limits.framebufferColorSampleCounts & device_properties.limits.framebufferDepthSampleCounts;
-    GFX_ASSERT((supported_samples & num_samples));
+    if (!(supported_samples & num_samples))
+    {
+        GFX_LOG_ERROR("Failed to create texture '%s' (%u invalid samples)", debug_name, num_samples);
+        return {};
+    }
     GFX_ASSERT(num_samples == 1 || (num_mipmaps == 1 && !desc.data));
     GFX_ASSERT(num_layers == 1 || desc.texture_type == TextureType::Texture2DArray || desc.texture_type == TextureType::TextureCube || desc.texture_type == TextureType::TextureCubeArray);
     GFX_ASSERT((desc.texture_type != TextureType::TextureCube && desc.texture_type != TextureType::TextureCubeArray) || num_layers % 6 == 0);
 
-    Handle<Texture> handle = texture_pool.Alloc();
-
-    Texture& texture = handle.Get();
+    Texture texture = {};
     texture.texture_extent = desc.texture_extent;
     texture.texture_format = static_cast<VkFormat>(desc.texture_format);
     texture.texture_usage = desc.texture_usage;
@@ -6595,21 +6969,36 @@ Handle<Texture> Device::CreateTexture(const TextureDesc& desc)
     };
 
     VmaAllocationInfo alloc_info{};
-    GFX_CHECK(vmaCreateImage(vma_allocator, &image_info, &create_info, &texture.vk_image, &texture.vk_allocation, &alloc_info));
+    const VkResult result = vmaCreateImage(vma_allocator, &image_info, &create_info, &texture.vk_image, &texture.vk_allocation, &alloc_info);
     texture.allocated_size = alloc_info.size;
 #else
-    GFX_CHECK(vkCreateImage(vk_device, &image_info, nullptr, &texture.vk_image));
-    texture.vk_allocation = gpu_allocator.AllocateTexture(*this, texture.vk_image, desc.memory_type);
+    VkResult result = vkCreateImage(vk_device, &image_info, nullptr, &texture.vk_image);
+    if (result == VK_SUCCESS)
+    {
+        texture.vk_allocation = gpu_allocator.AllocateTexture(*this, texture.vk_image, desc.memory_type);
+        if (!texture.vk_allocation.vk_memory)
+        {
+            vkDestroyImage(vk_device, texture.vk_image, nullptr);
+            result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+    }
     texture.allocated_size = texture.vk_allocation.size;
 #endif
+    if (result != VK_SUCCESS)
+    {
+        GFX_LOG_ERROR("Failed to create texture '%s', %ux%ux%u (%s)", debug_name, desc.texture_extent.x, desc.texture_extent.y, desc.texture_extent.z, string_VkResult(result));
+        return {};
+    }
 
     texture.vk_image_view = CreateImageView(texture);
 
     texture.sampler = desc.sampler.IsValid() ? desc.sampler : GetSampler(DefaultSampler::LinearClamp);
 
-    if ((desc.texture_usage & (TextureUsage::Sample | TextureUsage::Storage)) && !(texture.IsDepthTexture() && texture.IsStencilTexture()))
+    const Handle<Texture> handle = texture_pool.Alloc(std::move(texture));
+
+    if ((desc.texture_usage & (TextureUsage::Sample | TextureUsage::Storage)) && !(handle->IsDepthTexture() && handle->IsStencilTexture()))
     {
-        texture.texture_usage |= TextureUsage::Bindless;
+        handle->texture_usage |= TextureUsage::Bindless;
         bindless_resource_pool.StoreTexture(*this, handle);
     }
 
@@ -6620,7 +7009,7 @@ Handle<Texture> Device::CreateTexture(const TextureDesc& desc)
 
     if (desc.debug_name)
     {
-        SetDebugName(texture.vk_image, desc.debug_name);
+        SetDebugName(handle->vk_image, desc.debug_name);
     }
 
     return handle;
@@ -6628,6 +7017,7 @@ Handle<Texture> Device::CreateTexture(const TextureDesc& desc)
 
 Handle<Texture> Device::CreateTextureView(const TextureViewDesc& desc)
 {
+    GFX_ASSERT_MAIN_THREAD();
     Texture* source = texture_pool.GetPtr(desc.texture);
     GFX_ASSERT(source);
     Texture& src = *source;
@@ -6680,11 +7070,11 @@ Handle<Texture> Device::CreateTextureView(const TextureViewDesc& desc)
 
 Handle<AccelerationStructure> Device::CreateAccelerationStructure(const AccelerationStructureDesc& desc)
 {
+    GFX_ASSERT_MAIN_THREAD();
     GFX_ASSERT(ray_tracing_functions.create_acceleration_structure && "RayTracing or RayQuery is not enabled");
     const bool top_level = desc.level == AccelerationLevel::Top;
 
-    Handle<AccelerationStructure> handle = acceleration_structure_pool.Alloc();
-    AccelerationStructure& structure = handle.Get();
+    AccelerationStructure structure = {};
     structure.level = desc.level;
     structure.build = desc.build;
 
@@ -6723,8 +7113,6 @@ Handle<AccelerationStructure> Device::CreateAccelerationStructure(const Accelera
     const u64 scratch_alignment = acceleration_structure_properties.minAccelerationStructureScratchOffsetAlignment;
     structure.build_scratch_size = AlignUpToMultiple(sizes.buildScratchSize, scratch_alignment);
     structure.update_scratch_size = AlignUpToMultiple(sizes.updateScratchSize, scratch_alignment);
-    GFX_ASSERT(structure.build_scratch_size <= ACCELERATION_STRUCTURE_SCRATCH_SIZE && "build scratch too large");
-    GFX_ASSERT(structure.update_scratch_size <= ACCELERATION_STRUCTURE_SCRATCH_SIZE && "update scratch too large");
 
     structure.buffer = CreateBuffer(
     {
@@ -6733,6 +7121,9 @@ Handle<AccelerationStructure> Device::CreateAccelerationStructure(const Accelera
         .buffer_usage = BufferUsage::AccelerationStructureStorage,
         .memory_type = MemoryType::GPU,
     });
+
+    if (!structure.buffer.IsValid())
+        return {};
 
     const VkAccelerationStructureCreateInfoKHR create_info =
     {
@@ -6750,6 +7141,8 @@ Handle<AccelerationStructure> Device::CreateAccelerationStructure(const Accelera
     };
     structure.device_address = ray_tracing_functions.get_device_address(vk_device, &address_info);
 
+    const Handle<AccelerationStructure> handle = acceleration_structure_pool.Alloc(std::move(structure));
+
     if (top_level)
     {
         bindless_resource_pool.StoreAccelerationStructure(*this, handle);
@@ -6757,7 +7150,7 @@ Handle<AccelerationStructure> Device::CreateAccelerationStructure(const Accelera
 
     if (desc.debug_name)
     {
-        SetDebugName(structure.vk_acceleration_structure, desc.debug_name);
+        SetDebugName(handle->vk_acceleration_structure, desc.debug_name);
     }
 
     return handle;
@@ -6765,6 +7158,7 @@ Handle<AccelerationStructure> Device::CreateAccelerationStructure(const Accelera
 
 void Device::Destroy(Handle<Buffer> handle)
 {
+    GFX_ASSERT_MAIN_THREAD();
     const Buffer* buffer = buffer_pool.GetPtr(handle);
     if (buffer == nullptr)
     {
@@ -6784,6 +7178,7 @@ void Device::Destroy(Handle<Buffer> handle)
 
 void Device::Destroy(Handle<ShaderModule> handle)
 {
+    GFX_ASSERT_MAIN_THREAD();
     ShaderModule* shader_module = shader_module_pool.GetPtr(handle);
     if (shader_module == nullptr)
     {
@@ -6805,6 +7200,7 @@ void Device::Destroy(Handle<ShaderModule> handle)
 
 void Device::Destroy(Handle<Pipeline> handle)
 {
+    GFX_ASSERT_MAIN_THREAD();
     Pipeline* pipeline = pipeline_pool.GetPtr(handle);
     if (pipeline == nullptr)
     {
@@ -6828,6 +7224,7 @@ void Device::Destroy(Handle<Pipeline> handle)
 
 void Device::Destroy(Handle<Texture> handle)
 {
+    GFX_ASSERT_MAIN_THREAD();
     const Texture* texture = texture_pool.GetPtr(handle);
     if (texture == nullptr)
     {
@@ -6860,6 +7257,7 @@ void Device::Destroy(Handle<Texture> handle)
 
 void Device::Destroy(Handle<AccelerationStructure> handle)
 {
+    GFX_ASSERT_MAIN_THREAD();
     const AccelerationStructure* structure = acceleration_structure_pool.GetPtr(handle);
     if (structure == nullptr)
     {
@@ -6882,7 +7280,6 @@ CommandBuffer Device::AcquireCommandBuffer(QueueType queue_type)
 {
     CommandQueue& queue = queue_type == QueueType::Compute ? compute_queue : graphics_queue;
     CommandBuffer cmd = queue.Acquire(*this);
-    cmd.device = this;
     cmd.queue_type = queue_type;
     cmd.frame_slot = last_frame_index;
 
@@ -6898,8 +7295,9 @@ CommandBuffer Device::AcquireCommandBuffer(QueueType queue_type)
 
 Frame Device::NewFrame()
 {
-    GFX_ASSERT(graphics_queue.num_open_command_buffers == 0 && "submit other command buffers before NewFrame");
-    GFX_ASSERT(compute_queue.num_open_command_buffers == 0 && "submit compute command buffers before NewFrame");
+    GFX_ASSERT_MAIN_THREAD();
+    GFX_ASSERT(graphics_queue.num_open_command_buffers.load(std::memory_order_relaxed) == 0 && "submit other command buffers before NewFrame");
+    GFX_ASSERT(compute_queue.num_open_command_buffers.load(std::memory_order_relaxed) == 0 && "submit compute command buffers before NewFrame");
     FlushUploads();
 
     const VkSemaphore timelines[] = { graphics_timeline, compute_timeline };
@@ -6920,12 +7318,12 @@ Frame Device::NewFrame()
     DestroyDeletedResources(frame_index);
 
     gpu_timings.clear();
-    if (frame.num_timestamps > 0)
+    const u32 num_timestamps = std::min<u32>(frame.num_timestamps.load(std::memory_order_relaxed), GFX_MAX_QUERY_TIMESTAMPS);
+    if (num_timestamps > 0)
     {
-        GFX_CHECK(vkGetQueryPoolResults(vk_device, frame.query_pool, 0, frame.num_timestamps, frame.num_timestamps * sizeof(u64), frame.timestamps.data(), sizeof(u64),
-                                       VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+        GFX_CHECK(vkGetQueryPoolResults(vk_device, frame.query_pool, 0, num_timestamps, num_timestamps * sizeof(u64), frame.timestamps.data(), sizeof(u64), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
 
-        for (u32 i = 0; i < frame.num_timestamps; i += 2)
+        for (u32 i = 0; i < num_timestamps; i += 2)
         {
             gpu_timings.push_back(
             {
@@ -6935,8 +7333,8 @@ Frame Device::NewFrame()
             });
         }
 
-        vkResetQueryPool(vk_device, frame.query_pool, 0, frame.num_timestamps);
-        frame.num_timestamps = 0;
+        vkResetQueryPool(vk_device, frame.query_pool, 0, num_timestamps);
+        frame.num_timestamps.store(0, std::memory_order_relaxed);
     }
 
     temp_allocator.NewFrame(frame_index);
@@ -6954,61 +7352,21 @@ Frame Device::NewFrame()
     };
 }
 
-SyncPoint Device::SubmitFrame(Frame& frame, Span<const SyncPoint> waits)
+SyncPoint Device::Submit(const CommandBuffer& cmd, Span<const SyncPoint> waits)
 {
-    GFX_ASSERT(graphics_queue.num_open_command_buffers == 1 && "submit all other command buffers first");
-    temp_allocator.EndFrame();
-
-    const bool present = swapchain.acquired;
-    if (present)
-        frame.cmd.TransitionTexture(swapchain.GetCurrentTexture(), TextureState::Present);
-
-    VkSemaphoreSubmitInfo present_waits[] =
-    {
-        {
-            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-            .pNext = nullptr,
-            .semaphore = frame_data[frame_index].acquire_semaphore,
-            .value = 0,
-            .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-            .deviceIndex = 0,
-        },
-    };
-
-    VkSemaphoreSubmitInfo signals[] =
-    {
-        {
-            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-            .pNext = nullptr,
-            .semaphore = present ? swapchain.GetRenderFinishedSemaphore() : VK_NULL_HANDLE,
-            .value = 0,
-            .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-            .deviceIndex = 0,
-        },
-    };
-
-    const u32 num_present_semaphores = present ? 1 : 0;
-    const SyncPoint point = Submit(frame.cmd, waits, Span(present_waits, num_present_semaphores), Span(signals, num_present_semaphores));
-    if (present)
-    {
-        Present();
-        swapchain.acquired = false;
-    }
-
-    frame_index = (frame_index + 1) % GFX_MAX_FRAMES_IN_FLIGHT;
-    ++frame_number;
-    swapchain_valid = false;
-    return point;
+    return Submit(Span<const CommandBuffer>(&cmd, 1), waits);
 }
 
-SyncPoint Device::Submit(const CommandBuffer& cmd, Span<const SyncPoint> waits, Span<VkSemaphoreSubmitInfo> extra_waits, Span<VkSemaphoreSubmitInfo> extra_signals)
+SyncPoint Device::Submit(Span<const CommandBuffer> cmds, Span<const SyncPoint> waits, Span<VkSemaphoreSubmitInfo> extra_waits, Span<VkSemaphoreSubmitInfo> extra_signals)
 {
+    GFX_ASSERT_MAIN_THREAD();
+    GFX_ASSERT(!cmds.empty());
     constexpr u32 MAX_SIGNALS = 8;
-    constexpr u32 MAX_WAITS = 8;
     GFX_ASSERT(extra_signals.size() < MAX_SIGNALS);
+    constexpr u32 MAX_WAITS = 8;
     GFX_ASSERT(waits.size() + extra_waits.size() < MAX_WAITS);
 
-    const bool compute = cmd.queue_type == QueueType::Compute;
+    const bool compute = cmds[0].queue_type == QueueType::Compute;
     if (compute)
         FlushUploads();
 
@@ -7063,7 +7421,7 @@ SyncPoint Device::Submit(const CommandBuffer& cmd, Span<const SyncPoint> waits, 
             .deviceIndex = 0,
         };
 
-        compute_queue.Submit(cmd, compute_timeline_value, Span(wait_infos, num_waits), Span(signals, num_signals));
+        compute_queue.Submit(*this, cmds, compute_timeline_value, Span(wait_infos, num_waits), Span(signals, num_signals));
         frame_data[last_frame_index].last_compute_value = compute_timeline_value;
 
         return
@@ -7091,7 +7449,7 @@ SyncPoint Device::Submit(const CommandBuffer& cmd, Span<const SyncPoint> waits, 
         upload_cmd = recorded.vk_cmd_buffer;
     }
 
-    graphics_queue.Submit(cmd, graphics_timeline_value, Span(wait_infos, num_waits), Span(signals, num_signals), upload_cmd);
+    graphics_queue.Submit(*this, cmds, graphics_timeline_value, Span(wait_infos, num_waits), Span(signals, num_signals), upload_cmd);
 
     frame_data[last_frame_index].last_graphics_value = graphics_timeline_value;
     return
@@ -7099,6 +7457,61 @@ SyncPoint Device::Submit(const CommandBuffer& cmd, Span<const SyncPoint> waits, 
         .semaphore = graphics_timeline,
         .value = graphics_timeline_value,
     };
+}
+
+
+SyncPoint Device::SubmitFrame(Frame& frame, Span<const CommandBuffer> cmds, Span<const SyncPoint> waits)
+{
+    GFX_ASSERT_MAIN_THREAD();
+    GFX_ASSERT(graphics_queue.num_open_command_buffers.load(std::memory_order_relaxed) == cmds.size() + 1 && "submit all other command buffers first");
+    GFX_ASSERT(compute_queue.num_open_command_buffers.load(std::memory_order_relaxed) == 0 && "submit compute command buffers before SubmitFrame");
+    
+    temp_allocator.EndFrame();
+
+    const bool present = swapchain.acquired;
+    if (present)
+        frame.cmd.TransitionTexture(swapchain.GetCurrentTexture(), TextureState::Present);
+
+    CommandBuffer frame_cmds[GFX_MAX_COMMAND_SLOTS];
+    std::copy(cmds.begin(), cmds.end(), frame_cmds);
+    frame_cmds[cmds.size()] = frame.cmd;
+
+    VkSemaphoreSubmitInfo present_waits[] =
+    {
+        {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+            .pNext = nullptr,
+            .semaphore = frame_data[frame_index].acquire_semaphore,
+            .value = 0,
+            .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .deviceIndex = 0,
+        },
+    };
+
+    VkSemaphoreSubmitInfo signals[] =
+    {
+        {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+            .pNext = nullptr,
+            .semaphore = present ? swapchain.GetRenderFinishedSemaphore() : VK_NULL_HANDLE,
+            .value = 0,
+            .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            .deviceIndex = 0,
+        },
+    };
+
+    const u32 num_present_semaphores = present ? 1 : 0;
+    const SyncPoint point = Submit(Span<const CommandBuffer>(frame_cmds, cmds.size() + 1), waits, Span(present_waits, num_present_semaphores), Span(signals, num_present_semaphores));
+    if (present)
+    {
+        Present();
+        swapchain.acquired = false;
+    }
+
+    frame_index = (frame_index + 1) % GFX_MAX_FRAMES_IN_FLIGHT;
+    ++frame_number;
+    swapchain_valid = false;
+    return point;
 }
 
 bool Device::IsComplete(SyncPoint point) const
@@ -7124,6 +7537,7 @@ void Device::WaitFor(SyncPoint point) const
 
 void Device::WaitForUploads()
 {
+    GFX_ASSERT_MAIN_THREAD();
     WaitFor(
     {
         .semaphore = graphics_timeline,
@@ -7211,13 +7625,14 @@ const DeviceFeatures& Device::GetEnabledFeatures() const
 
 Handle<Texture> Device::GetSwapchainTexture()
 {
+    GFX_ASSERT_MAIN_THREAD();
     if (!swapchain_valid)
         return {};
 
     if (!swapchain.acquired)
     {
         const VkResult result = vkAcquireNextImageKHR(vk_device, swapchain.vk_swapchain, UINT64_MAX, frame_data[frame_index].acquire_semaphore, nullptr, &swapchain.image_index);
-        if (result == VK_ERROR_OUT_OF_DATE_KHR)
+        if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_ERROR_SURFACE_LOST_KHR)
         {
             swapchain.needs_recreation = true;
             swapchain_valid = false;
@@ -7232,8 +7647,6 @@ Handle<Texture> Device::GetSwapchainTexture()
         swapchain.acquired = true;
         Texture& backbuffer = swapchain.GetCurrentTexture().Get();
         backbuffer.state = TextureState::Undefined;
-        backbuffer.stages = PipelineStage::ColorOutput;
-        backbuffer.access = StageAccess::None;
     }
 
     return swapchain.GetCurrentTexture();
@@ -7300,6 +7713,7 @@ DeviceInfo Device::GetInfo() const
 
 MemoryStats Device::GetMemoryStats() const
 {
+    GFX_ASSERT_MAIN_THREAD();
 #if GFX_USE_VMA
     VmaTotalStatistics statistics = {};
     vmaCalculateStatistics(vma_allocator, &statistics);
@@ -7636,7 +8050,6 @@ void Device::CreateLogicalDevice(const DeviceConfig& config)
 
 void Device::CreateFrameData()
 {
-    frame_data.resize(GFX_MAX_FRAMES_IN_FLIGHT);
     gpu_timings.reserve(GFX_MAX_QUERY_TIMESTAMPS / 2);
 
     const VkQueryPoolCreateInfo create_info =
@@ -7649,7 +8062,7 @@ void Device::CreateFrameData()
 
     for (i32 i = 0; i < GFX_MAX_FRAMES_IN_FLIGHT; ++i)
     {
-        FrameData& frame = frame_data[i]; 
+        FrameData& frame = frame_data[i];
         frame.acquire_semaphore = CreateBinarySemaphore();
         frame.pass_names.resize(GFX_MAX_QUERY_TIMESTAMPS);
         frame.timestamps.resize(GFX_MAX_QUERY_TIMESTAMPS);
@@ -7884,7 +8297,7 @@ CommandBuffer Device::RecordUploadCommands(u64 timeline_value)
 
         if (copy.upload_start)
         {
-            PendingBarriers& pending = *cmd.pending_barriers;
+            PendingBarriers& pending = cmd.command_slot->pending_barriers;
             pending.texture_barriers[pending.num_texture_barriers++] = barrier;
             cmd.FlushBarriers();
         }
@@ -7940,6 +8353,7 @@ CommandBuffer Device::RecordUploadCommands(u64 timeline_value)
 
 u64 Device::FlushUploads()
 {
+    GFX_ASSERT_MAIN_THREAD();
     if (upload_ring.copies.empty())
         return last_upload_value;
 
@@ -7956,7 +8370,7 @@ u64 Device::FlushUploads()
             .deviceIndex = 0,
         },
     };
-    upload_queue.Submit(cmd, graphics_timeline_value, {}, signals);
+    upload_queue.Submit(*this, {cmd}, graphics_timeline_value, {}, signals);
 
     frame_data[last_frame_index].last_graphics_value = last_upload_value;
     return last_upload_value;
@@ -7968,7 +8382,9 @@ bool Device::RecreateSwapchainIfNeeded()
         return false;
 
     VkSurfaceCapabilitiesKHR capabilities;
-    GFX_CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vk_physical_device, vk_surface, &capabilities));
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vk_physical_device, vk_surface, &capabilities) != VK_SUCCESS)
+        return false;
+
     VkExtent2D extent = capabilities.currentExtent;
 #if defined(GFX_WINDOW_GLFW)
     if (extent.width == UINT32_MAX)
@@ -8048,13 +8464,16 @@ bool Device::RecreateSwapchainIfNeeded()
     if (old_swapchain)
         vkDestroySwapchainKHR(vk_device, old_swapchain, nullptr);
 
-    GFX_CHECK(vkGetSwapchainImagesKHR(vk_device, swapchain.vk_swapchain, &swapchain.num_swapchain_textures, nullptr));
-    GFX_ASSERT(swapchain.num_swapchain_textures <= GFX_MAX_SWAPCHAIN_IMAGES);
+    u32 num_textures = 0;
+    GFX_CHECK(vkGetSwapchainImagesKHR(vk_device, swapchain.vk_swapchain, &num_textures, nullptr));
+    
+    std::vector<VkImage> images(num_textures);
+    GFX_CHECK(vkGetSwapchainImagesKHR(vk_device, swapchain.vk_swapchain, &num_textures, images.data()));
 
-    std::array<VkImage, GFX_MAX_SWAPCHAIN_IMAGES> images = {};
-    GFX_CHECK(vkGetSwapchainImagesKHR(vk_device, swapchain.vk_swapchain, &swapchain.num_swapchain_textures, images.data()));
+    swapchain.swapchain_textures.resize(num_textures);
+    swapchain.render_finished_semaphores.resize(num_textures);
 
-    for (u32 i = 0; i < swapchain.num_swapchain_textures; ++i)
+    for (u32 i = 0; i < num_textures; ++i)
     {
         const Handle<Texture> texture_handle = texture_pool.Alloc();
         swapchain.swapchain_textures[i] = texture_handle;
@@ -8081,12 +8500,13 @@ bool Device::RecreateSwapchainIfNeeded()
             .memory_type = MemoryType::GPU,
             .texture_extent = swapchain.extent,
         });
+        GFX_ASSERT(swapchain.swapchain_depth_texture.IsValid());
     }
 
-    for (u32 i = 0; i < swapchain.num_swapchain_textures; ++i)
+    for (u32 i = 0; i < num_textures; ++i)
         swapchain.render_finished_semaphores[i] = CreateBinarySemaphore();
 
-    GFX_LOG_DEBUG("Swapchain: %ux%u, %s, %s, %u images", extent.width, extent.height, string_VkFormat(surface_format.format), string_VkPresentModeKHR(present_mode), swapchain.num_swapchain_textures);
+    GFX_LOG_DEBUG("Swapchain: %ux%u, %s, %s, %u images", extent.width, extent.height, string_VkFormat(surface_format.format), string_VkPresentModeKHR(present_mode), num_textures);
     swapchain.needs_recreation = false;
     return true;
 }
@@ -8106,7 +8526,7 @@ void Device::Present()
     };
 
     const VkResult result = vkQueuePresentKHR(graphics_queue.vk_queue, &present_info);
-    if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR)
+    if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_ERROR_SURFACE_LOST_KHR || result == VK_SUBOPTIMAL_KHR)
         swapchain.needs_recreation = true;
     else if (result != VK_SUCCESS)
         GFX_LOG_FATAL("vkQueuePresentKHR failed: %s", string_VkResult(result));

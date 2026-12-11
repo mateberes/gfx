@@ -178,7 +178,15 @@ void Run(gfx::Device& device, Window& window, const SceneData& scene)
         blas.emplace_back(handle);
         blas_handles.push_back(handle);
     }
-    setup.BuildAccelerationStructures({blas_handles.data(), blas_handles.size()});
+
+    const gfx::Owned<gfx::Buffer> scratch_buffer(device.CreateBuffer(
+    {
+        .debug_name = "acceleration structure scratch",
+        .buffer_size = 64ull << 20,
+        .buffer_usage = gfx::BufferUsage::Storage,
+        .memory_type = gfx::MemoryType::GPU,
+    }));
+    setup.BuildAccelerationStructures({blas_handles.data(), blas_handles.size()}, scratch_buffer);
 
     const gfx::Owned<gfx::Buffer> mesh_buffer(device.CreateBuffer(
     {
@@ -219,7 +227,7 @@ void Run(gfx::Device& device, Window& window, const SceneData& scene)
         .build = gfx::AccelerationBuild::FastTrace,
         .max_instances = static_cast<u32>(instances.size()),
     }));
-    setup.BuildAccelerationStructure(top_level, instance_buffer, 0, static_cast<u32>(instances.size()));
+    setup.BuildAccelerationStructure(top_level, instance_buffer, 0, static_cast<u32>(instances.size()), scratch_buffer);
     device.WaitFor(device.Submit(setup));
 
     Camera camera =

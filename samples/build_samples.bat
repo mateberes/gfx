@@ -15,7 +15,7 @@ call "%VS_PATH%\VC\Auxiliary\Build\vcvars64.bat" >nul 2>nul || exit /b 1
 
 set OBJ=build\x64\Release\samples
 set OUT=bin\x64\Release
-set CFLAGS=/nologo /std:c++20 /Zc:preprocessor /EHsc /O2 /DNDEBUG /I src /I samples /I "%VULKAN_SDK%\Include"
+set CFLAGS=/nologo /std:c++20 /EHsc /O2 /DNDEBUG /I src /I samples /I "%VULKAN_SDK%\Include"
 set LFLAGS=/link /LIBPATH:"%VULKAN_SDK%\Lib" vulkan-1.lib user32.lib
 set GLSLC="%VULKAN_SDK%\Bin\glslc.exe" -I src --target-env=vulkan1.3 -O
 set REFLECT=%VULKAN_SDK%\Source\SPIRV-Reflect
