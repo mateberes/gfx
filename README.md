@@ -115,6 +115,39 @@ GFX_GLOBAL(FrameData, frame)
 ```
 `GFX_LAYOUT` checks the std430 layout at compile time and against the shader at runtime
 
+## Multithreaded recording
+Any thread can acquire a command buffer and record into it:
+
+```cpp
+gfx::Frame frame = device.NewFrame();
+
+gfx::CommandBuffer cmd_shadow;
+gfx::CommandBuffer cmd_gbuffer;
+
+std::thread shadow_thread([&]
+{
+    cmd_shadow = device.AcquireCommandBuffer();
+    ShadowPass(cmd_shadow);
+});
+
+std::thread gbuffer_thread([&]
+{
+    cmd_gbuffer = device.AcquireCommandBuffer();
+    GBufferPass(cmd_gbuffer);
+});
+
+shadow_thread.join();
+gbuffer_thread.join();
+
+// main thread
+LightingPass(frame.cmd);
+
+device.SubmitFrame(frame, { cmd_shadow, cmd_gbuffer });
+```
+Every texture and buffer a shader reads or writes must be listed in the `inputs` or `outputs` of its pass.
+
+Independent command buffers can overlap. `SubmitFrame` adds the barriers between dependent ones, in list order with `frame.cmd` last.
+
 ## Configuration
 Define these before including `gfx.h`
 
@@ -127,7 +160,7 @@ Define these before including `gfx.h`
 | `GFX_USE_VMA` | off | VMA instead of the built-in allocator |
 | `GFX_USE_GLM` | off | glm types for vectors |
 | `GFX_HANDLE_64` | off | 64 bit handles instead of 32 bit |
-| `GFX_LOG_FN` | none | add `#define GFX_LOG_FN gfx::GFX_Log` for logging |
+| `GFX_LOG_FN` | warnings and errors only | Log function |
 
 
 ## Optional includes
